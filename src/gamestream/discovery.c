@@ -186,6 +186,7 @@ struct scan_job {
     int abandoned;
     scan_results_t res;
     char hint_host[64];
+    unsigned short port;
 };
 
 static void scan_add(scan_results_t *r, const char *ip, unsigned short port,
@@ -193,7 +194,7 @@ static void scan_add(scan_results_t *r, const char *ip, unsigned short port,
     if (r->total >= MDNS_MAX_HOSTS)
         return;
     for (int i = 0; i < r->total; i++)
-        if (!strcmp(r->hosts[i].address, ip)) {
+        if (r->hosts[i].port == port && !strcmp(r->hosts[i].address, ip)) {
             /* Refresh an already-listed host in place (name/online). */
             if (name && name[0])
                 snprintf(r->hosts[i].instance, sizeof(r->hosts[i].instance),
@@ -224,7 +225,7 @@ static void scan_set_phase(scan_results_t *r, const char *fmt, ...) {
 
 /* --- TCP confirm probe ----------------------------------------------
  *
- * Confirm the saved PC: /serverinfo over plain HTTP on 47989 must answer
+ * Confirm the saved PC: /serverinfo on the selected HTTP port must answer
  * HTTP 200 with an appversion field (every GameStream/Sunshine host
  * sends it), and the reply's <hostname> (Sunshine includes it) becomes
  * the display name. Connects to a LIVE host return in milliseconds; only
@@ -256,7 +257,7 @@ static unsigned long long sweep_now_ms(void) {
     return (unsigned long long)tv.tv_sec * 1000ull + tv.tv_usec / 1000ull;
 }
 
-static int probe_host(const char *ip, char *name_out, size_t name_cap) {
+static int probe_host(const char *ip, unsigned short port, char *name_out, size_t name_cap) {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0)
         return 0;
@@ -266,7 +267,7 @@ static int probe_host(const char *ip, char *name_out, size_t name_cap) {
     dst.sin_len = sizeof(dst);
 #endif
     dst.sin_family = AF_INET;
-    dst.sin_port = htons(47989);
+    dst.sin_port = htons(port);
     inet_pton(AF_INET, ip, &dst.sin_addr);
 
     /* Bounding attempt (honored on Linux; ignored by Orbis for connect,
@@ -337,7 +338,7 @@ static int probe_host(const char *ip, char *name_out, size_t name_cap) {
     char req[128];
     int len = snprintf(req, sizeof(req),
                        "GET /serverinfo?uniqueid=0123456789ABCDEF HTTP/1.0\r\n"
-                       "Host: %s\r\n\r\n", ip);
+                       "Host: %s:%u\r\n\r\n", ip, (unsigned)port);
     if (send(fd, req, (size_t)len, 0) != len) {
         close(fd);
         return 0;
@@ -422,14 +423,14 @@ static void scan_run_phases(scan_job_t *j) {
 
     scan_set_phase(r, "Checking %s", j->hint_host);
     char name[64] = {0};
-    if (probe_host(j->hint_host, name, sizeof(name))) {
+    if (probe_host(j->hint_host, j->port, name, sizeof(name))) {
         pthread_mutex_lock(&j->mtx);
-        scan_add(r, j->hint_host, 47989, name, 1, NULL);
+        scan_add(r, j->hint_host, j->port, name, 1, NULL);
         pthread_mutex_unlock(&j->mtx);
     } else {
         /* Keep the entry (the UI seeded it) but mark it unreachable. */
         pthread_mutex_lock(&j->mtx);
-        scan_add(r, j->hint_host, 47989, NULL, 0, NULL);
+        scan_add(r, j->hint_host, j->port, NULL, 0, NULL);
         pthread_mutex_unlock(&j->mtx);
         LOGI("scan: %s not answering", j->hint_host);
     }
@@ -450,11 +451,12 @@ static void *scan_job_thread(void *arg) {
     return NULL;
 }
 
-scan_job_t *scan_job_begin(const char *hint_host) {
+scan_job_t *scan_job_begin(const char *hint_host, unsigned short port) {
     scan_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;
     pthread_mutex_init(&j->mtx, NULL);
+    j->port = port;
     if (hint_host && hint_host[0] && mdns_valid_ipv4(hint_host))
         snprintf(j->hint_host, sizeof(j->hint_host), "%s", hint_host);
     snprintf(j->res.phase, sizeof(j->res.phase), "Starting scan");

@@ -20,6 +20,7 @@ typedef struct {
     unsigned short httpsPort;
 
     bool paired;
+    bool pairing_probe_failed;
     int currentGame;
     int serverMajorVersion;
     int serverCodecModeSupport;

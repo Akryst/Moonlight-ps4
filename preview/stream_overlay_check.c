@@ -32,6 +32,10 @@ int main(void){
             if(r==1 && selected==4)save_ppm("build-tests/stream-overlays-720.ppm",&s);
         }
         const int counts[]={-1,0,1,VIDEO_STATS_HISTORY,VIDEO_STATS_HISTORY+1000};
+        ui_clear(&s,0xff344456);ui_stream_hint(&s,240);
+        if(r==0)save_ppm("build-tests/steam-hint.ppm",&s);
+        if(r==1)save_ppm("build-tests/steam-hint-720.ppm",&s);
+        if(r==2)save_ppm("build-tests/steam-hint-480.ppm",&s);
         for(unsigned i=0;i<sizeof(counts)/sizeof(counts[0]);i++){
             v.frame_count=counts[i];v.fps=NAN;v.rx_mbps=INFINITY;v.frame_ms[0]=NAN;
             ui_stream_stats(&s,&v);ui_stream_hold(&s,2000);ui_stream_hint(&s,220);

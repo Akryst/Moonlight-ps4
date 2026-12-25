@@ -7,12 +7,17 @@
 #define CONFIG_DIR_PS4 "/data/moonlight"
 #define CONFIG_MAX_HOST 128
 #define CONFIG_MAX_APP  128
+#define GS_DEFAULT_HTTP_PORT 47989
+
+/* Split a legacy host:port in place. Plain addresses retain the supplied port. */
+int config_split_host(char *host, unsigned short *port);
 
 typedef struct {
     STREAM_CONFIGURATION stream; // embedded: width/height/fps/bitrate/...
 
     char host[CONFIG_MAX_HOST];
     unsigned short http_port; // discovered SRV port; manual IP defaults to 47989
+    bool paired_before; // hint only, never grants access
     char app_name[CONFIG_MAX_APP]; // name or numeric id
     char last_app[CONFIG_MAX_APP]; // library selection, separate from the launched app
     char debug_host[64];
@@ -26,10 +31,11 @@ typedef struct {
     bool show_stats; // on-screen perf overlay (FPS/decode/convert/present/KB per frame)
     bool paired_ok; // runtime only
     bool autostart; // boot straight into app_name (set with SQUARE on a game)
-    int ui_theme; // Midnight, Mono, Blue Wave, Daylight, Cinema (0..4)
+    int ui_theme; // Orbis, Mono, Blue Wave, Daylight, Cinema, Midnight
     bool reduced_motion;
     int controller_deadzone; // percent, 0..25
     bool swap_face_buttons; // swap Cross/Circle on the host, menu remains unchanged
+    bool steam_big_picture; // Ctrl+1 instead of the in-game Shift+Tab shortcut
 
     /* Feature additions. */
     char wol_mac[24];      // "AA:BB:CC:DD:EE:FF"; empty = Wake-on-LAN off

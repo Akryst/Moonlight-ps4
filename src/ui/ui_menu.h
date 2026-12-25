@@ -2,6 +2,7 @@
 #pragma once
 void ui_show_splash(int theme,int reduced_motion);
 
+void ui_menu_close_on_return(int app_id);
 #include "../config.h"
 #include "../gamestream/client.h"
 #include "../gamestream/launch_flow.h"

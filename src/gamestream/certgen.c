@@ -55,21 +55,27 @@ void uuid_v4(client_identity_t *id, char *out37) {
 static int read_file(const char *path, char *buf, size_t buflen) {
     FILE *f = fopen(path, "rb");
     if (!f)
-        return -1;
+        return errno == ENOENT ? 1 : -1;
     size_t n = fread(buf, 1, buflen - 1, f);
-    fclose(f);
+    int failed = ferror(f) || n == buflen - 1;
+    if (fclose(f) != 0 || failed) return -1;
     buf[n] = '\0';
     return n > 0 ? 0 : -1;
 }
 
 static int write_file(const char *path, const char *buf) {
-    FILE *f = fopen(path, "wb");
+    char tmp[528];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
     if (!f)
         return -1;
     size_t len = strlen(buf);
     size_t n = fwrite(buf, 1, len, f);
-    fclose(f);
-    return n == len ? 0 : -1;
+    if (fclose(f) != 0 || n != len || rename(tmp, path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 static int generate_identity(client_identity_t *id) {
@@ -151,16 +157,21 @@ int identity_init(client_identity_t *id, const char *keydir) {
     snprintf(key_path, sizeof(key_path), "%s/%s", keydir, KEY_FILE);
     LOGI("identity: paths cert=%s key=%s", cert_path, key_path);
 
-    int have = read_file(cert_path, id->cert_pem, sizeof(id->cert_pem)) == 0 &&
-               read_file(key_path, id->key_pem, sizeof(id->key_pem)) == 0;
+    int cert_status = read_file(cert_path, id->cert_pem, sizeof(id->cert_pem));
+    int key_status = read_file(key_path, id->key_pem, sizeof(id->key_pem));
+    if (cert_status < 0 || key_status < 0) {
+        gs_error = "Could not read the saved pairing. Check storage.";
+        return GS_FAILED;
+    }
+    int have = !cert_status && !key_status;
     LOGI("identity: certs on disk=%d", have);
 
     if (have) {
         if (mbedtls_pk_parse_key(&id->key, (unsigned char *)id->key_pem,
                                  strlen(id->key_pem) + 1, NULL, 0,
                                  mbedtls_ctr_drbg_random, &id->rng) != 0) {
-            LOGW("identity: parse key FAIL; regenerating");
-            have = 0;
+            gs_error = "Invalid saved pairing key";
+            return GS_FAILED;
         } else {
             LOGI("identity: key loaded OK");
         }

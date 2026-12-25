@@ -1,4 +1,15 @@
-# Guide shortcut fix — development build 01.36
+# Steam shortcut in 01.45
+
+Press L1 + R1 + Options once. The default sends Shift + Tab for the Steam
+in-game overlay. For the Steam menu inside Big Picture, choose Big Picture
+under Settings > Controller > Steam shortcut. This sends Ctrl + 1.
+The host receives keyboard input, so the intended app must have focus.
+Neither mode sends the Xbox Guide flag. The physical PS button stays local.
+
+The controller test checks both keyboard sequences and release ordering.
+On hardware, check that holding the chord opens the intended menu only once.
+
+## Historical Guide behavior in 01.36
 
 L1 + R1 + Options previously held Guide for as long as all three buttons were
 down. The moment one button was released, remaining buttons were forwarded again.

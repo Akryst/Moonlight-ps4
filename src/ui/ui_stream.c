@@ -3,10 +3,10 @@
 #include <math.h>
 #include <stdio.h>
 
-#define PANEL 0xff111214u
+#define PANEL 0xff08182eu
 #define TEXT 0xfff3f1ecu
-#define DIM 0xffa5a7aau
-#define RULE 0xff343638u
+#define DIM 0xffb9d5f3u
+#define RULE 0xff314965u
 static int scale(const ui_surface_t *s,int value){return value*s->h/1080;}
 static void right_label(ui_surface_t *s,int x,int y,int width,int size,uint32_t color,const char *text){
     int measured=ui_label_w(size,0,text);
@@ -21,7 +21,7 @@ static void control_hint(ui_surface_t *s,int button,int x,int y,const char *text
 
 void ui_stream_menu(ui_surface_t *s,const qm_view_t *m){
     if(!m || !m->open || s->h<360)return;
-    int margin=scale(s,42),w=scale(s,550),h=scale(s,780);
+    int margin=scale(s,42),w=scale(s,650),h=scale(s,820);
     int x=s->w-margin-w,y=(s->h-h)/2,pad=scale(s,32);
     ui_round_rect_alpha(s,x,y,w,h,scale(s,20),PANEL,248);
     ui_moonlight_logo(s,x+pad+scale(s,12),y+scale(s,38),scale(s,12),TEXT);
@@ -37,15 +37,15 @@ void ui_stream_menu(ui_surface_t *s,const qm_view_t *m){
         if(i==3)ui_rect(s,x+pad,row_y-scale(s,18),w-pad*2,scale(s,1),RULE);
         uint32_t fg=selected?PANEL:TEXT;
         int has_value=i<=QM_ROW_BITRATE;
-        int value_w=scale(s,112),text_w=w-pad*2-(has_value?value_w+scale(s,16):0);
-        ui_label_fit(s,x+pad,row_y+scale(s,16),scale(s,26),0,fg,names[i],text_w);
+        int value_w=scale(s,164),text_w=w-pad*2-(has_value?value_w+scale(s,16):0);
+        ui_label_fit(s,x+pad,row_y+scale(s,12),scale(s,31),0,fg,names[i],text_w);
         char value[24];
         if(i==QM_ROW_TOUCHPAD || i==QM_ROW_OVERLAY){
             int on=i==QM_ROW_TOUCHPAD?m->touchpad:m->overlay;
             snprintf(value,sizeof(value),"%s",on?"On":"Off");
         }else if(i==QM_ROW_BITRATE)snprintf(value,sizeof(value),"%d Mbps",m->bitrate/1000);
         else continue;
-        right_label(s,x+w-pad-value_w,row_y+scale(s,17),value_w,scale(s,24),fg,value);
+        right_label(s,x+w-pad-value_w,row_y+scale(s,14),value_w,scale(s,28),fg,value);
     }
     int info_y=y+scale(s,657);
     if(m->sel==QM_ROW_BITRATE){
@@ -96,25 +96,40 @@ void ui_stream_stats(ui_surface_t *s,const video_live_stats_t *v){
     }
 }
 
+static void shortcut(ui_surface_t *s,int x,int y,const char **keys,int count,const char *label){
+    int font=scale(s,28),height=scale(s,54),gap=scale(s,34);
+    for(int i=0;i<count;i++){
+        int width=scale(s,i==2?156:78);
+        ui_round_rect(s,x,y,width,height,scale(s,10),0xff314965);
+        int tw=ui_label_w(font,1,keys[i]);
+        ui_label(s,x+(width-tw)/2,y+(height-font*4/3)/2,font,1,TEXT,keys[i]);
+        x+=width;
+        if(i+1<count){
+            ui_label(s,x+(gap-ui_label_w(font,0,"+"))/2,y+(height-font*4/3)/2,font,0,DIM,"+");
+            x+=gap;
+        }
+    }
+    int size=scale(s,32);
+    ui_label(s,x+scale(s,24),y+(height-size*4/3)/2,size,0,TEXT,label);
+}
+
 void ui_stream_hint(ui_surface_t *s,unsigned opacity){
-    if(s->h<360)return;
-    int w=scale(s,654),h=scale(s,60),x=(s->w-w)/2,y=s->h-h-scale(s,30);
-    ui_round_rect_alpha(s,x,y,w,h,scale(s,12),PANEL,opacity);
-    int cy=y+scale(s,15);
-    ui_label(s,x+scale(s,22),cy,scale(s,21),0,TEXT,"Hold L3 + R3");
-    ui_label(s,x+scale(s,180),cy,scale(s,21),0,DIM,"Stream menu");
-    ui_rect(s,x+scale(s,325),y+scale(s,17),scale(s,1),scale(s,27),RULE);
-    ui_control_image(s,UI_L1,x+scale(s,344),y+scale(s,12),scale(s,36));
-    ui_control_image(s,UI_R1,x+scale(s,385),y+scale(s,12),scale(s,36));
-    ui_control_image(s,UI_OPTIONS,x+scale(s,426),y+scale(s,12),scale(s,36));
-    ui_label(s,x+scale(s,478),cy,scale(s,21),0,DIM,"Guide (PS)");
+    if(s->h<360 || !opacity)return;
+    const char *menu[]={"L3","R3"},*steam[]={"L1","R1","OPTIONS"};
+    int w=scale(s,1320),h=scale(s,104),x=(s->w-w)/2,y=s->h-h-scale(s,76);
+    ui_round_rect_alpha(s,x,y,w,h,scale(s,18),PANEL,opacity);
+    int top=y+scale(s,25);
+    shortcut(s,x+scale(s,34),top,menu,2,"Hold for stream menu");
+    ui_rect(s,x+scale(s,630),top,scale(s,2)+1,scale(s,54),0xff49617d);
+    shortcut(s,x+scale(s,666),top,steam,3,"Steam menu");
 }
 void ui_stream_hold(ui_surface_t *s,int progress){
     if(progress<=0 || s->h<360)return;
     if(progress>1000)progress=1000;
-    int w=scale(s,270),h=scale(s,64),x=(s->w-w)/2,y=s->h-scale(s,160);
-    ui_round_rect_alpha(s,x,y,w,h,scale(s,12),PANEL,240);
-    ui_label(s,x+scale(s,20),y+scale(s,10),scale(s,20),0,TEXT,"Opening stream menu");
-    ui_rect(s,x+scale(s,20),y+scale(s,48),w-scale(s,40),scale(s,3),RULE);
-    ui_rect(s,x+scale(s,20),y+scale(s,48),(w-scale(s,40))*progress/1000,scale(s,3),TEXT);
+    int w=scale(s,440),h=scale(s,104),x=(s->w-w)/2,y=s->h-h-scale(s,76);
+    ui_round_rect_alpha(s,x,y,w,h,scale(s,18),0xff08182e,240);
+    int size=scale(s,30);
+    ui_label(s,(s->w-ui_label_w(size,0,"Opening stream menu"))/2,y+scale(s,16),size,0,TEXT,"Opening stream menu");
+    ui_rect(s,x+scale(s,32),y+scale(s,74),w-scale(s,64),scale(s,6),0xff314965);
+    ui_rect(s,x+scale(s,32),y+scale(s,74),(w-scale(s,64))*progress/1000,scale(s,6),TEXT);
 }

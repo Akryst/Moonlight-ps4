@@ -10,6 +10,8 @@ clang "${common[@]}" preview/async_art_check.c src/ui/ui_draw.c src/ui/ui_theme.
 build-tests/async-art-check
 clang "${common[@]}" preview/native_menu_check.c src/ui/ui_theme.c src/gamestream/gs_errors.c -lm -pthread -Wl,--gc-sections -o build-tests/native-menu-check
 build-tests/native-menu-check
+clang "${common[@]}" preview/orbis_check.c src/config.c src/ui/ui_draw.c src/ui/ui_art.c src/ui/ui_theme.c src/gamestream/discovery.c src/gamestream/gs_errors.c -lm -pthread -Wl,--gc-sections -o build-tests/orbis-check
+build-tests/orbis-check
 clang "${common[@]}" preview/config_preferences_check.c src/config.c -o build-tests/config-preferences-check
 build-tests/config-preferences-check
 http_libraries=build-host/third_party/mbedtls/library
@@ -22,6 +24,9 @@ clang "${common[@]}" preview/http_check.c src/gamestream/gs_http.c src/gamestrea
     "$http_libraries/libmbedtls.a" "$http_libraries/libmbedx509.a" "$http_libraries/libmbedcrypto.a" \
     -pthread -o build-tests/http-check
 build-tests/http-check
+clang "${common[@]}" preview/identity_check.c src/gamestream/certgen.c src/gamestream/gs_errors.c \
+    "$http_libraries/libmbedx509.a" "$http_libraries/libmbedcrypto.a" -pthread -o build-tests/identity-check
+build-tests/identity-check
 python3 preview/playnite_check.py
 
 sdk_headers=/home/akryst/ps4dev/OpenOrbis/PS4Toolchain/include
@@ -33,6 +38,8 @@ if [[ -d "$sdk_headers" ]]; then
 fi
 clang "${common[@]}" preview/fork_flow_check.c src/config.c src/gamestream/gs_errors.c -Wl,--gc-sections -pthread -o build-tests/fork-flow-check
 build-tests/fork-flow-check
+clang "${common[@]}" preview/session_check.c -Wl,--gc-sections -pthread -o build-tests/session-check
+build-tests/session-check
 
 clang "${common[@]}" preview/quick_menu_check.c src/ui/quick_menu.c -pthread -o build-tests/quick-menu-check
 build-tests/quick-menu-check

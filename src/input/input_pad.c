@@ -17,8 +17,10 @@
 #include <unistd.h>
 
 static int s_deadzone=8, s_swap_face;
+static bool s_big_picture;
 static pthread_mutex_t pad_mutex=PTHREAD_MUTEX_INITIALIZER;
-void input_set_preferences(int deadzone,bool swap) {
+void input_set_preferences(int deadzone,bool swap,bool big_picture) {
+    s_big_picture = big_picture;
     s_deadzone=deadzone<0?0:deadzone>25?25:deadzone; s_swap_face=!!swap;
 }
 
@@ -697,8 +699,20 @@ static void slot_forward(int slot, const OrbisPadData *pad, unsigned mask,
 
     int buttons = (int)pad_to_host_buttons(pad);
 
-    int neutral=guide_chord_neutral(&p->guide);
-    buttons=guide_chord_filter(&p->guide,buttons,now_us());
+    int neutral=guide_chord_neutral(&p->guide), trigger;
+    buttons=guide_chord_filter(&p->guide,buttons,now_us(),&trigger);
+    if (trigger) {
+        /* Send the Steam shortcut once. Queue releases immediately so
+         * unplugging the controller cannot leave a modifier held. */
+        short modifier = s_big_picture ? 0xA2 : 0xA0; /* left Ctrl / Shift */
+        short key = s_big_picture ? 0x31 : 0x09;      /* 1 / Tab */
+        char flags = s_big_picture ? MODIFIER_CTRL : MODIFIER_SHIFT;
+        if (LiSendKeyboardEvent(modifier, KEY_ACTION_DOWN, 0) == 0) {
+            if (LiSendKeyboardEvent(key, KEY_ACTION_DOWN, flags) == 0)
+                LiSendKeyboardEvent(key, KEY_ACTION_UP, flags);
+            LiSendKeyboardEvent(modifier, KEY_ACTION_UP, 0);
+        }
+    }
     neutral|=guide_chord_neutral(&p->guide);
 
     /* Touchpad mouse mode (slot 0): the touch surface drives the host

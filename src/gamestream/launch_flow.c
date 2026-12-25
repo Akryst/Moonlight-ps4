@@ -38,20 +38,15 @@ int launch_app_flow(gs_server_t *server, STREAM_CONFIGURATION *stream,
                     int app_id, bool sops, bool local_audio,
                     const char *display_name, launch_progress_t *progress) {
     progress_set(progress, "Preparing...");
-
-    /* Sunshine cannot run two apps at once: cancel a different running
-     * app before launching (same-app is the resume path, keep it). */
-    if (server->currentGame != 0 && server->currentGame != app_id) {
-        if (flow_stopped(progress))
-            goto cancelled;
-        progress_set(progress, "Closing the current session on your PC...");
-        LOGI("launch flow: currentGame=%d != %d -> cancel previous",
-             server->currentGame, app_id);
-        (void)gs_quit_app(server);
-    }
-
+    int resuming = server->currentGame == app_id;
     if (flow_stopped(progress))
         goto cancelled;
+
+    if (server->currentGame && server->currentGame != app_id) {
+        progress_set(progress, "Another game is running. Close it from the library first.");
+        return -1;
+    }
+
     progress_set(progress, "Asking your PC to start '%s'...",
                  game_or(display_name));
 
@@ -67,15 +62,20 @@ int launch_app_flow(gs_server_t *server, STREAM_CONFIGURATION *stream,
         /* Transport-level failure: the request may have reached the host.
          * Ask the server what actually happened before deciding. */
         progress_set(progress, "No answer - checking your PC...");
-        if (gs_refresh_status(server) == GS_OK && server->currentGame == app_id) {
-            LOGI("launch flow: launch response lost, but app %d is live "
-                 "server-side; continuing", app_id);
-            progress_set(progress, "'%s' is running - continuing...",
-                         game_or(display_name));
-            goto ok; /* LiStartConnection decides from here */
+        if (gs_refresh_status(server) != GS_OK || !server->paired) {
+            progress_set(progress, "Could not check the session. Try again.");
+            return -1;
         }
         if (flow_stopped(progress))
             goto cancelled;
+        if (resuming && !server->currentGame) {
+            progress_set(progress, "The session ended. Return to the library.");
+            return -1;
+        }
+        if (server->currentGame && server->currentGame != app_id) {
+            progress_set(progress, "Another game is running on your PC.");
+            return -1;
+        }
         progress_set(progress, "No answer - retrying...");
         LOGI("launch flow: launch retry (fresh connection)");
         if (gs_start_app(server, stream, app_id, sops, local_audio, 0xf) == GS_OK)
@@ -83,76 +83,17 @@ int launch_app_flow(gs_server_t *server, STREAM_CONFIGURATION *stream,
         LOGW("launch flow: attempt 2 FAIL: %s", gs_error ? gs_error : "?");
     }
 
-    /* Still failing: a stale session (e.g. a previous run died mid-stream
-     * and Sunshine still holds the app busy) is the most common cause.
-     * Cancel whatever runs, let the host settle for a moment, then make
-     * one final attempt (01.46: the settle measurably helped forks that
-     * take a moment to release the previous session). */
-    if (server->currentGame != 0) {
-        if (flow_stopped(progress))
-            goto cancelled;
-        progress_set(progress, "Session stuck - cleaning it up...");
-        LOGI("launch flow: session held by app %d -> cancel and relaunch",
-             server->currentGame);
-        (void)gs_quit_app(server);
-        if (flow_stopped(progress))
-            goto cancelled;
-        LOGI("launch flow: settle 600 ms, final attempt");
-        usleep(600 * 1000);
-        if (flow_stopped(progress))
-            goto cancelled;
-        progress_set(progress, "One more try...");
-        if (gs_start_app(server, stream, app_id, sops, local_audio, 0xf) == GS_OK)
-            goto ok;
-        LOGW("launch flow: final attempt FAIL: %s", gs_error ? gs_error : "?");
-    }
     progress_set(progress, "Could not start the game. (%s)",
                  gs_error ? gs_error : "no answer");
     return -1;
 
 ok:
-    /* Cancellation wins even over success: if the user pressed CIRCLE
-     * while the (bounded) request was in flight, honor it - returning to
-     * the menu is what "Cancelling..." promised. The host-side session
-     * (if one started) is cleaned by the menu's session chip (OPTIONS)
-     * or the next launch's cancel-previous step. */
+    /* Leave any game running if cancellation raced the host response. */
     if (flow_stopped(progress))
         goto cancelled;
     progress_set(progress, "'%s' is starting on your PC...",
                  game_or(display_name));
     return 0;
-
-cancelled:
-    progress_set(progress, "Cancelled.");
-    return -2;
-}
-
-int launch_recover_flow(gs_server_t *server, STREAM_CONFIGURATION *stream,
-                        int app_id, bool sops, bool local_audio,
-                        const char *display_name, launch_progress_t *progress) {
-    progress_set(progress, "Recovering the session...");
-
-    if (server->currentGame != 0) {
-        if (flow_stopped(progress))
-            goto cancelled;
-        progress_set(progress, "Closing the stuck session...");
-        LOGI("recover flow: cancelling app %d", server->currentGame);
-        (void)gs_quit_app(server);
-    }
-    if (flow_stopped(progress))
-        goto cancelled;
-    progress_set(progress, "Starting '%s' cleanly...",
-                 game_or(display_name));
-    if (gs_start_app(server, stream, app_id, sops, local_audio, 0xf) == GS_OK) {
-        if (flow_stopped(progress))
-            goto cancelled;
-        progress_set(progress, "'%s' is starting on your PC...",
-                     game_or(display_name));
-        return 0;
-    }
-    LOGW("recover flow: relaunch FAIL: %s", gs_error ? gs_error : "?");
-    progress_set(progress, "Could not recover the session.");
-    return -1;
 
 cancelled:
     progress_set(progress, "Cancelled.");
@@ -177,8 +118,10 @@ int launch_resume_flow(gs_server_t *server,STREAM_CONFIGURATION *stream,int app_
     progress_set(p,"Reconnecting to your PC...");
     if(flow_stopped(p))return -2;
     if(gs_refresh_status(server)!=GS_OK){progress_set(p,"PC unavailable: %s",gs_error?gs_error:"no answer");return -1;}
+    if(!server->paired){progress_set(p,"Could not verify the session. Reconnect to your PC.");return -1;}
     if(flow_stopped(p))return -2;
-    if(server->currentGame && server->currentGame!=app_id){progress_set(p,"A different game is running on your PC.");return -1;}
+    if(!server->currentGame){progress_set(p,"The session ended. Start the game from the library.");return -1;}
+    if(server->currentGame!=app_id){progress_set(p,"A different game is running on your PC.");return -1;}
     progress_set(p,"Resuming '%s'...",game_or(name));
     int rc=gs_start_app(server,stream,app_id,sops,local_audio,0xf);
     if(flow_stopped(p))return -2;

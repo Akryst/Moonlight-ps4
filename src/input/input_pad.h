@@ -20,7 +20,7 @@ bool input_should_quit(void);
 
 // Reset quit/combo/controller announcement (before entering menu or stream).
 void input_reset(void);
-void input_set_preferences(int deadzone_percent,bool swap_face_buttons);
+void input_set_preferences(int deadzone_percent,bool swap_face_buttons,bool big_picture);
 
 /* host rumble event for controller `slot` (0..3). low/high are
  * 0..255 for the large/slow and small/fast DS4 motors respectively. */

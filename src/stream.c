@@ -29,8 +29,8 @@
 
 static gs_server_t s_server;
 static client_identity_t s_id;
-static volatile int s_connected;
-static volatile int s_terminated_by_host; /* connectionTerminated fired */
+enum { STREAM_STARTING, STREAM_ACTIVE, STREAM_DROPPED };
+static atomic_int connection_state;
 static char s_stream_title[CONFIG_MAX_APP];
 static char handshake_error[160];
 
@@ -56,23 +56,85 @@ static unsigned long long stream_now_ms(void) {
     return (unsigned long long)tv.tv_sec * 1000ull + tv.tv_usec / 1000ull;
 }
 
-static int s_catalog_requested;
-static atomic_int launch_busy,connect_busy;
-static atomic_int catalog_done;
-typedef struct {char host[CONFIG_MAX_HOST];} catalog_job_t;
-static void *catalog_worker(void *arg){
-    catalog_job_t *job=arg;http_resp_t response={0};
-    int rc=http_get_timeout(job->host,47991,1,"/moonlight-ps4/open",&response,HTTP_FLAG_FRESH,60000);
-    http_resp_free(&response);free(job);atomic_store(&catalog_done,rc==GS_OK?1:2);
-    LOGI("startup Steam/Playnite sync => %d (optional companion)",rc);return NULL;
+static atomic_int launch_busy;
+
+/* PS4 connect() can outlive cancellation by minutes. Reserve a slot per
+ * endpoint so an abandoned PC cannot block a different one. Only the UI
+ * reserves slots and writes addresses. Workers only release their slot. */
+typedef struct {
+    atomic_int busy;
+    char host[CONFIG_MAX_HOST];
+    unsigned short port;
+} connect_slot_t;
+static connect_slot_t connect_slots[3];
+
+static connect_slot_t *connect_reserve(const char *host, unsigned short port) {
+    connect_slot_t *available = NULL;
+    for (size_t i = 0; i < sizeof(connect_slots)/sizeof(connect_slots[0]); i++) {
+        connect_slot_t *slot = &connect_slots[i];
+        if (!atomic_load(&slot->busy)) available = slot;
+        else if (slot->port == port && !strcmp(slot->host, host)) return NULL;
+    }
+    if (available) {
+        snprintf(available->host, sizeof(available->host), "%s", host);
+        available->port = port;
+        atomic_store(&available->busy, 1);
+    }
+    return available;
 }
-int stream_take_catalog_update(void){return atomic_exchange(&catalog_done,0)==1;}
-static void catalog_start(const char *host){
-    if(s_catalog_requested)return;
-    catalog_job_t *job=calloc(1,sizeof(*job));if(!job)return;
-    snprintf(job->host,sizeof(job->host),"%s",host);pthread_t thread;
-    if(pthread_create(&thread,NULL,catalog_worker,job)){free(job);return;}
-    pthread_detach(thread);s_catalog_requested=1;
+typedef struct {
+    char host[CONFIG_MAX_HOST];
+    unsigned generation;
+} catalog_job_t;
+static pthread_mutex_t catalog_lock = PTHREAD_MUTEX_INITIALIZER;
+static catalog_job_t catalog;
+static int catalog_ready;
+
+static void *catalog_worker(void *arg) {
+    catalog_job_t *job = arg;
+    http_resp_t response = {0};
+    int rc = http_get_timeout(job->host, 47991, 1, "/moonlight-ps4/open",
+                              &response, HTTP_FLAG_FRESH, 60000);
+    http_resp_free(&response);
+    pthread_mutex_lock(&catalog_lock);
+    if (job->generation == catalog.generation) {
+        catalog_ready = rc == GS_OK;
+        if (!catalog_ready) catalog.host[0] = 0; /* retry on next connection */
+    }
+    pthread_mutex_unlock(&catalog_lock);
+    free(job);
+    return NULL;
+}
+
+int stream_take_catalog_update(void) {
+    pthread_mutex_lock(&catalog_lock);
+    int ready = catalog_ready;
+    catalog_ready = 0;
+    pthread_mutex_unlock(&catalog_lock);
+    return ready;
+}
+
+/* Late replies from a previous PC must never refresh the new library. */
+static void catalog_start(const char *host) {
+    pthread_mutex_lock(&catalog_lock);
+    if (strcmp(catalog.host, host)) {
+        catalog.generation++;
+        catalog_ready = 0;
+        catalog.host[0] = 0;
+        catalog_job_t *job = malloc(sizeof(*job));
+        if (job) {
+            snprintf(catalog.host, sizeof(catalog.host), "%s", host);
+            *job = catalog;
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, catalog_worker, job)) {
+                free(job);
+                catalog.host[0] = 0;
+            } else {
+                pthread_detach(thread);
+            }
+        }
+    }
+    pthread_mutex_unlock(&catalog_lock);
 }
 
 static void cl_stage_starting(int stage) {
@@ -85,16 +147,15 @@ static void cl_stage_failed(int stage, int errorCode) {
     LOGE("connection: stage FAIL %s (%d) err=%d", name, stage, errorCode);
 }
 static void cl_connection_started(void) {
-    s_connected = 1;
-    s_terminated_by_host = 0;
+    int starting = STREAM_STARTING;
+    atomic_compare_exchange_strong(&connection_state, &starting, STREAM_ACTIVE);
     LOGI("connection: streaming active");
     if (s_stream_title[0])
         LOGN("%s", s_stream_title);
 }
 static void cl_connection_terminated(int errorCode) {
     LOGE("connection: terminated err=%d", errorCode);
-    s_connected = 0;
-    s_terminated_by_host = 1;
+    atomic_store(&connection_state, STREAM_DROPPED);
     input_request_quit();
 }
 /* host rumble -> DS4 motors (large/slow = lowFreq, small/fast =
@@ -162,10 +223,6 @@ static int resolve_app_id(gs_server_t *server, const char *app_name) {
             app_id = a->id;
             LOGI("name match => %d", app_id);
         }
-    }
-    if (!app_id && list) {
-        app_id = list->id;
-        LOGW("no match; using first app id=%d '%s'", app_id, list->name);
     }
     xml_applist_free(list);
     LOGI("resolve_app_id => %d (%d apps)", app_id, count);
@@ -259,16 +316,13 @@ typedef struct {
     int abandoned;
     int rc;
     char errbuf[128];
-    /* gs_init() target (captured; never dereferences globals that the
-     * main thread may touch while this runs). */
-    char host[CONFIG_MAX_HOST];
-    unsigned short http_port;
+    connect_slot_t *slot;
 } connect_job_t;
 
 static void *connect_job_thread(void *arg) {
     connect_job_t *j = arg;
     gs_server_t local;
-    int rc = gs_init(&local, &s_id, j->host, j->http_port, NULL);
+    int rc = gs_init(&local, &s_id, j->slot->host, j->slot->port, NULL);
     const char *err = gs_error;
     pthread_mutex_lock(&j->mtx);
     if (!j->abandoned && rc == GS_OK) {
@@ -288,10 +342,10 @@ static void *connect_job_thread(void *arg) {
                  err ? err : "Could not connect to Sunshine");
     }
     j->rc = rc;
+    atomic_store(&j->slot->busy, 0);
     j->done = 1;
     int free_it = j->abandoned;
     pthread_mutex_unlock(&j->mtx);
-    atomic_store(&connect_busy,0);
     if (free_it) {
         pthread_mutex_destroy(&j->mtx);
         free(j);
@@ -387,24 +441,26 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
 
     LOGI("gs_init(%s:%u)...", cfg->host, (unsigned)cfg->http_port);
 
-    if(atomic_exchange(&connect_busy,1)){ui_menu_set_notice("The previous connection request is finishing. Retry shortly.");return -1;}
     connect_job_t *j=calloc(1,sizeof(*j));
-    if(!j){atomic_store(&connect_busy,0);ui_menu_set_notice("Not enough memory to connect.");return -1;}
+    if(!j){ui_menu_set_notice("Not enough memory to connect.");return -1;}
+    j->slot = connect_reserve(cfg->host, cfg->http_port);
+    if (!j->slot) {
+        free(j);
+        ui_menu_set_notice("A connection is still pending. Retry shortly.");
+        return -1;
+    }
     pthread_t th;
-    int threaded = 0;
-    memset(j, 0, sizeof(*j));
+    atomic_init(&j->done, 0);
     pthread_mutex_init(&j->mtx, NULL);
-    snprintf(j->host, sizeof(j->host), "%s", cfg->host);
-    j->http_port = cfg->http_port;
-    if (pthread_create(&th, NULL, connect_job_thread, j) == 0) {
-        threaded = 1;
-    } else {
-        /* No threads (never seen on PS4): run inline as before. */
-        LOGW("connect: worker unavailable; inline gs_init");
-        connect_job_thread(j);
+    if (pthread_create(&th, NULL, connect_job_thread, j) != 0) {
+        atomic_store(&j->slot->busy, 0);
+        pthread_mutex_destroy(&j->mtx);
+        free(j);
+        ui_menu_set_notice("Could not start the connection. Try again.");
+        return -1;
     }
 
-    if (threaded) {
+    {
         int cancelled = 0;
         connect_screen_run(cfg->host, j, &cancelled);
         pthread_mutex_lock(&j->mtx);
@@ -415,6 +471,7 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
         if (!done) {
             /* Worker still stuck in a (kernel-bounded) connect: let it
              * drain in the background and free itself. */
+            http_cancel_thread(th);
             pthread_detach(th);
             LOGW("connect: abandoned; worker draining in background");
             int woke = connect_failed_wol(cfg, cancelled);
@@ -430,6 +487,12 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
             return -1;
         }
         pthread_join(th, NULL);
+        if (cancelled) {
+            pthread_mutex_destroy(&j->mtx);
+            free(j);
+            ui_menu_set_notice("Connect cancelled.");
+            return -1;
+        }
     }
 
     int rc = j->rc;
@@ -453,6 +516,10 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
      * serverinfo just filled s_server.host_mac). */
     stream_sync_wol_mac(cfg, config_dir);
 
+    if (cfg->paired_before && s_server.pairing_probe_failed) {
+        ui_menu_set_notice("Secure connection failed. Retry or press Options in Computers to pair again.");
+        return -1;
+    }
     if (!s_server.paired) {
         char path[512];
         config_ensure_dir(config_dir);
@@ -484,8 +551,7 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
         snprintf(pin_line, sizeof(pin_line), "PIN: %s", pin);
         snprintf(line, sizeof(line), "Enter the PIN in Sunshine (%s)", cfg->host);
         ui_show_status("PAIR", pin_line, line);
-        LOGI(">>> PAIRING PIN=%s  -> https://%s:47990/pin  (timeout 120s)",
-             pin, cfg->host);
+        LOGI("Pairing with %s (timeout 120s)", cfg->host);
 
         /* gs_pair carries the 120 s budget per request now; the
          * host answered serverinfo moments ago, so the PIN phase cannot
@@ -515,6 +581,11 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
     } else {
         LOGI("already paired; skip pair");
     }
+    if (!cfg->paired_before) {
+        cfg->paired_before = true;
+        if (config_save(cfg, config_dir) != 0)
+            ui_menu_set_notice("Connected, but could not save the PC. Check storage.");
+    }
     catalog_start(cfg->host);
     return 0;
 }
@@ -525,11 +596,13 @@ static int stream_connect(app_config_t *cfg, const char *config_dir) {
  * "Starting <game>..." screen, so the wait is visible and cancellable
  * instead of the old "last menu frame frozen for up to a minute"
  * that users reported as a hang). */
+typedef enum { LAUNCH_GAME, REFRESH_GAME, RESUME_GAME } launch_action_t;
 typedef struct {
     launch_progress_t prog;
     gs_server_t srv;
     STREAM_CONFIGURATION stream;
-    int app_id,fn,abandoned;
+    int app_id,abandoned;
+    launch_action_t fn;
     bool sops,local_audio;
     char display[128];
 } launch_thread_t;
@@ -542,10 +615,9 @@ static void launch_job_free(launch_thread_t *a){pthread_mutex_destroy(&a->prog.m
 static void *launch_thread(void *arg){
     launch_thread_t *a=arg;
     int rc;
-    if(a->fn==2)rc=launch_refresh_flow(&a->srv,&a->app_id,a->display,&a->prog);
-    else if(a->fn==3)rc=launch_resume_flow(&a->srv,&a->stream,a->app_id,a->sops,a->local_audio,a->display,&a->prog);
-    else rc=a->fn==0?launch_app_flow(&a->srv,&a->stream,a->app_id,a->sops,a->local_audio,a->display,&a->prog)
-        :launch_recover_flow(&a->srv,&a->stream,a->app_id,a->sops,a->local_audio,a->display,&a->prog);
+    if(a->fn==REFRESH_GAME)rc=launch_refresh_flow(&a->srv,&a->app_id,a->display,&a->prog);
+    else if(a->fn==RESUME_GAME)rc=launch_resume_flow(&a->srv,&a->stream,a->app_id,a->sops,a->local_audio,a->display,&a->prog);
+    else rc=launch_app_flow(&a->srv,&a->stream,a->app_id,a->sops,a->local_audio,a->display,&a->prog);
     pthread_mutex_lock(&a->prog.mutex);
     a->prog.rc=rc;a->prog.done=1;int abandoned=a->abandoned;
     pthread_mutex_unlock(&a->prog.mutex);
@@ -553,7 +625,7 @@ static void *launch_thread(void *arg){
     if(abandoned)launch_job_free(a);
     return NULL;
 }
-static int run_launch_threaded(app_config_t *cfg,int app_id,int fn,const char *display,char *reason,size_t cap){
+static int run_launch_threaded(app_config_t *cfg,int app_id,launch_action_t fn,const char *display,char *reason,size_t cap){
     if(atomic_exchange(&launch_busy,1)){if(reason && cap)snprintf(reason,cap,"The previous request is still finishing. Retry shortly.");return -1;}
     launch_thread_t *a=calloc(1,sizeof(*a));
     if(!a){atomic_store(&launch_busy,0);if(reason && cap)snprintf(reason,cap,"Not enough memory to start a game.");return -1;}
@@ -565,23 +637,36 @@ static int run_launch_threaded(app_config_t *cfg,int app_id,int fn,const char *d
     if(pthread_create(&th,NULL,launch_thread,a)){
         atomic_store(&launch_busy,0);launch_job_free(a);if(reason && cap)snprintf(reason,cap,"Could not create the launch worker.");return -1;
     }
-    ui_launch_screen_run(display,fn==2?"REFRESHING":fn?"RECONNECTING":NULL,&a->prog);
+    ui_launch_screen_run(display,fn==REFRESH_GAME?"REFRESHING":fn==RESUME_GAME?"RECONNECTING":NULL,&a->prog);
     pthread_mutex_lock(&a->prog.mutex);
     int done=a->prog.done;
     if(!done){a->prog.cancelled=1;a->abandoned=1;}
     pthread_mutex_unlock(&a->prog.mutex);
     if(!done){http_cancel_thread(th);pthread_detach(th);return -2;}
     pthread_join(th,NULL);
-    int rc=a->prog.rc;
+    int rc=a->prog.cancelled ? -2 : a->prog.rc;
     if(rc==0){s_server=a->srv;server_rebind(&s_server);cfg->stream=a->stream;
-        if(fn==2)snprintf(cfg->app_name,sizeof(cfg->app_name),"%d",a->app_id);
+        if(fn==REFRESH_GAME)snprintf(cfg->app_name,sizeof(cfg->app_name),"%d",a->app_id);
     }
     if(reason && cap)snprintf(reason,cap,"%s",rc?a->prog.phase:"");
     launch_job_free(a);return rc;
 }
 
+static int start_connection(app_config_t *cfg) {
+    input_reset();
+    video_present_begin_session(cfg->dec_pipeline_depth);
+    video_stats_begin_session();
+    handshake_error[0] = 0;
+    atomic_store(&connection_state, STREAM_STARTING);
+    int ret = LiStartConnection(&s_server.serverInfo, &cfg->stream, &s_cl,
+                                &s_dr, &s_ar, &s_prefer_ycbcr_flag,
+                                sizeof(s_prefer_ycbcr_flag), NULL, 0);
+    LOGI("LiStartConnection => %d", ret);
+    return ret;
+}
+
 /* reconnect after a mid-stream drop. The game is still running on
- * the host, so the RESUME ladder (launch_recover_flow) re-attaches to the
+ * the host, so the RESUME ladder (launch_resume_flow) re-attaches to the
  * live session instead of relaunching it. Three automatic attempts, then
  * the user decides (X retry / CIRCLE back to the menu) - the prompt waits
  * indefinitely so a PC that takes a minute to come back is still one X
@@ -591,25 +676,14 @@ static int stream_reconnect(app_config_t *cfg, int app_id,
                             const char *display) {
     char reason[160];
     for (int attempt = 1; ; attempt++) {
-        int rrc = run_launch_threaded(cfg, app_id, 3, display,
+        int rrc = run_launch_threaded(cfg, app_id, RESUME_GAME, display,
                                       reason, sizeof(reason));
         if (rrc == -2) {
             LOGI("reconnect: cancelled on the launch screen");
             return -1;
         }
         if (rrc == 0) {
-            input_reset();
-            video_present_begin_session(cfg->dec_pipeline_depth);
-            video_stats_begin_session();
-            LOGI("reconnect: LiStartConnection begin (attempt %d)...",
-                 attempt);
-            int ret = LiStartConnection(&s_server.serverInfo, &cfg->stream,
-                                        &s_cl, &s_dr, &s_ar,
-                                        &s_prefer_ycbcr_flag,
-                                        sizeof(s_prefer_ycbcr_flag), NULL, 0);
-            LOGI("reconnect: LiStartConnection => %d", ret);
-            if (ret == 0) {
-                s_terminated_by_host = 0;
+            if (start_connection(cfg) == 0) {
                 LOGN("Connection restored");
                 return 0;
             }
@@ -631,9 +705,8 @@ static int stream_reconnect(app_config_t *cfg, int app_id,
  * and click it again. */
 static int stream_play(app_config_t *cfg, const char *config_dir) {
     ui_controls_preload();
-    input_set_preferences(cfg->controller_deadzone,cfg->swap_face_buttons);
+    input_set_preferences(cfg->controller_deadzone,cfg->swap_face_buttons,cfg->steam_big_picture);
     cfg->stream.audioConfiguration=cfg->surround51?AUDIO_CONFIGURATION_51_SURROUND:AUDIO_CONFIGURATION_STEREO;
-    s_connected = 0;
     s_quit_app_after_stream = 0; /* defensive: no stale quit-app request */
     snprintf(s_stream_title, sizeof(s_stream_title), "%s", cfg->app_name);
 
@@ -666,14 +739,9 @@ restart:
          cfg->stream.fps, cfg->stream.bitrate, cfg->sops, cfg->local_audio,
          s_server.currentGame);
 
-    /* the ladder runs on a worker thread while an animated status
-     * screen (with CIRCLE-to-cancel) draws here. Previously this whole
-     * sequence ran inline with the LAST MENU FRAME frozen on screen -
-     * bounded attempts of 15s+14s+15s+10s+15s stacked to over a minute,
-     * which every field user read as "the app froze when I clicked a
-     * game" (and force-closing mid-ladder left a half-launched host
-     * session, making the NEXT click even slower). */
-    int lrc = run_launch_threaded(cfg, app_id, 0, display, reason, sizeof(reason));
+    /* Check a cached live session against the PC before resuming it. */
+    launch_action_t action = s_server.currentGame == app_id ? RESUME_GAME : LAUNCH_GAME;
+    int lrc = run_launch_threaded(cfg, app_id, action, display, reason, sizeof(reason));
     while (lrc == -1) {
         int choice = ui_launch_fail_screen_run(display, reason, 1);
         if (choice == UI_LAUNCH_FAIL_BACK) {
@@ -681,12 +749,13 @@ restart:
             return -1;
         }
         if (choice == UI_LAUNCH_FAIL_REFRESH) {
-            int refreshed=run_launch_threaded(cfg,app_id,2,display,reason,sizeof(reason));
+            int refreshed=run_launch_threaded(cfg,app_id,REFRESH_GAME,display,reason,sizeof(reason));
             if(refreshed==-2)return -2;
             if(refreshed!=0)continue;
             app_id=atoi(cfg->app_name);config_save(cfg,config_dir);
         }
-        lrc = run_launch_threaded(cfg, app_id, 0, display, reason, sizeof(reason));
+        action = s_server.currentGame == app_id ? RESUME_GAME : LAUNCH_GAME;
+        lrc = run_launch_threaded(cfg, app_id, action, display, reason, sizeof(reason));
     }
     if (lrc == -2) {
         ui_menu_set_notice("Launch cancelled.");
@@ -695,8 +764,6 @@ restart:
     if (lrc != 0)
         return -1;
     LOGI("gs_start_app OK");
-
-    input_reset();
 
     LiInitializeConnectionCallbacks(&s_cl);
     s_cl.stageStarting = cl_stage_starting;
@@ -751,59 +818,28 @@ restart:
     if (cfg->show_stats && s_prefer_ycbcr_flag)
         LOGW("stream: Perf overlay requires BGRA; disable YCbCr to see it");
 
-    video_present_begin_session(cfg->dec_pipeline_depth);
-    video_stats_begin_session();
-    handshake_error[0]=0;
-    LOGI("LiStartConnection begin...");
-    int ret = LiStartConnection(&s_server.serverInfo, &cfg->stream, &s_cl,
-                                &s_dr, &s_ar, &s_prefer_ycbcr_flag,
-                                sizeof(s_prefer_ycbcr_flag), NULL, 0);
-    LOGI("LiStartConnection => %d", ret);
-
-    /* a handshake failure against a session that IS live host-side
-     * (launch or resume succeeded, but RTSP/ENet did not) used to end this
-     * click with "Streaming failed" - the infamous "first click fails,
-     * second works" pattern: the second click went through the ladder's
-     * cancel-and-relaunch branch. Collapse that into the SAME click:
-     * cancel the stuck session, relaunch cleanly (both visible on the
-     * animated screen), then try the handshake once more. */
+    int ret = start_connection(cfg);
+    int resume_failed = 0;
     if (ret != 0 && s_server.currentGame == app_id) {
-        LOGW("stream: handshake failed on a live session (resume path); "
-             "recovering in-click");
-        int rrc = run_launch_threaded(cfg, app_id, 1, display, reason,
-                                      sizeof(reason));
-        if (rrc == -2) {
-            ui_menu_set_notice("Launch cancelled.");
-            return -2;
-        }
-        if (rrc == 0) {
-            input_reset();
-            video_present_begin_session(cfg->dec_pipeline_depth);
-            video_stats_begin_session();
-            LOGI("LiStartConnection retry begin...");
-            ret = LiStartConnection(&s_server.serverInfo, &cfg->stream, &s_cl,
-                                    &s_dr, &s_ar, &s_prefer_ycbcr_flag,
-                                    sizeof(s_prefer_ycbcr_flag), NULL, 0);
-            LOGI("LiStartConnection retry => %d", ret);
-        }
+        /* Retry the same live game once. Only explicit user actions may close it. */
+        int rc = run_launch_threaded(cfg, app_id, RESUME_GAME, display,
+                                     reason, sizeof(reason));
+        if (rc == -2) return -2;
+        if (rc == 0) ret = start_connection(cfg);
+        else resume_failed = 1;
     }
-
     if (ret != 0) {
-        /* Handshake failure: stay on the screen and offer X-to-retry (no
-         * refresh prompt - the app list is not the suspect here). */
-        gs_quit_app(&s_server);
-        snprintf(reason, sizeof(reason), "Streaming failed. (%s)",
-                 handshake_error[0]?handshake_error:"connection error");
-        int choice = ui_launch_fail_screen_run(display, reason, 0);
-        if (choice == UI_LAUNCH_FAIL_RETRY)
+        if (!resume_failed)
+            snprintf(reason, sizeof(reason), "Streaming failed. (%s)",
+                     handshake_error[0] ? handshake_error : "connection error");
+        if (ui_launch_fail_screen_run(display, reason, 0) == UI_LAUNCH_FAIL_RETRY)
             goto restart;
         return -1;
     }
 
-    s_terminated_by_host = 0;
     for (;;) {
         LOGI("main loop; quick menu: hold L3+R3 2.5 s (toggles, bitrate, quit)");
-        LOGI("input: L1+R1+OPTIONS sends host Guide (PS) button");
+        LOGI("input: L1+R1+OPTIONS sends Steam %s",cfg->steam_big_picture?"Ctrl+1":"Shift+Tab");
         video_show_hint(6); /* transient on-screen reminder of the combos */
 
         struct timeval perf_start;
@@ -907,7 +943,7 @@ restart:
                     cfg->stream.bitrate, st.frames / elapsed, st.decodes / elapsed, st.dropped, elapsed);
                 perf_start = perf_end;
                 LOGI("stats t=%d connected=%d frames=%u decodes=%u drop=%u",
-                     ticks, s_connected, st.frames, st.decodes, st.dropped);
+                     ticks, atomic_load(&connection_state) == STREAM_ACTIVE, st.frames, st.decodes, st.dropped);
                 if (st.frames || st.decodes) {
                     double nd = st.decodes ? (double)st.decodes : 1.0;
                     double nf = st.frames ? (double)st.frames : 1.0;
@@ -921,7 +957,7 @@ restart:
                          (st.au_bytes_total / nd) / 1024.0);
                 }
             }
-            if (!s_connected && ticks > 500) { /* ~2 s at the 4 ms cadence */
+            if (atomic_load(&connection_state) != STREAM_ACTIVE && ticks > 500) { /* ~2 s at the 4 ms cadence */
                 LOGE("stream: connection lost after %d ticks", ticks);
                 break;
             }
@@ -955,25 +991,9 @@ restart:
             }
         }
 
-        /* "Quit app on PC" - after the session is down, tell the
-         * host to close the streamed app (fresh-connection /cancel, so it
-         * cannot race the streaming sockets or their threads - the same
-         * call the app list makes on OPTIONS over a running game). Then
-         * back to the client menu: the Moonlight app itself keeps running.
-         * Failure is non-fatal: the user still lands in the menu, and the
-         * app-list OPTIONS quit remains available there. */
         if (s_quit_app_after_stream) {
             s_quit_app_after_stream = 0;
-            LOGI("quick menu: closing the app on the PC");
-            if (gs_quit_app(&s_server) == GS_OK) {
-                LOGN("App closed on the PC");
-                ui_menu_set_notice("App closed on your PC.");
-            } else {
-                LOGW("quick menu: gs_quit_app failed: %s",
-                     gs_error ? gs_error : "?");
-                ui_menu_set_notice(
-                    "Stream ended. The app is still running on your PC.");
-            }
+            ui_menu_close_on_return(app_id);
             return 0;
         }
 
@@ -990,7 +1010,7 @@ restart:
             continue;
         }
 
-        if (!s_terminated_by_host) {
+        if (atomic_load(&connection_state) != STREAM_DROPPED) {
             /* No gs_quit_app: leave the game on Sunshine for resume -> "paused". */
             LOGN("Stream paused");
             LOGI("stream_play done OK -> return to menu");
@@ -1017,12 +1037,13 @@ restart:
  * window is gone - boot goes directly into the animated launch screen,
  * where CIRCLE still cancels into the menu at any point of the ladder. */
 int stream_run(app_config_t *cfg, const char *config_dir) {
-    s_connected = 0;
     int autostart_done = 0;
 
     LOGI("identity_init(%s)...", config_dir);
     if (identity_init(&s_id, config_dir) != GS_OK) {
         LOGE("identity_init FAIL: %s", gs_error ? gs_error : "?");
+        ui_show_status("PAIRING", "Cannot load pairing", gs_error ? gs_error : "Check storage.");
+        usleep(3000000);
         return -1;
     }
     LOGI("identity_init OK");
@@ -1058,9 +1079,7 @@ int stream_run(app_config_t *cfg, const char *config_dir) {
         if (rc == -2) {
             ui_menu_set_notice("Auto-start cancelled.");
         } else if (rc < 0) {
-            ui_menu_set_notice("Auto-start failed. Pick a game below, or press "
-                               "SQUARE on a game to change the default.");
-            connected = 0;
+            ui_menu_set_notice("Auto-start failed. Select a game to try again.");
         }
     }
 
@@ -1093,7 +1112,6 @@ int stream_run(app_config_t *cfg, const char *config_dir) {
                     ui_menu_set_notice("Launch cancelled.");
                 } else if (rc < 0) {
                     ui_menu_set_notice("Could not start the stream.");
-                    connected = 0;
                 }
             }
             continue;
@@ -1113,7 +1131,6 @@ int stream_run(app_config_t *cfg, const char *config_dir) {
             ui_menu_set_notice("Launch cancelled.");
         } else if (rc < 0) {
             ui_menu_set_notice("Could not start the stream.");
-            connected = 0;
         }
     }
 }

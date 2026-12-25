@@ -10,6 +10,7 @@
 //                 --time seconds, --out file.h264
 
 #include <stdio.h>
+#include "../config.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -105,7 +106,12 @@ static int cmd_init(const char *host) {
         return -1;
     }
     http_init(&g_id, getenv("MOONLIGHT_VERBOSE") != NULL);
-    int ret = gs_init(&g_server, &g_id, host, 47989, config_dir());
+    char address[CONFIG_MAX_HOST];
+    unsigned short port = GS_DEFAULT_HTTP_PORT;
+    if (strlen(host) >= sizeof(address)) return -1;
+    strcpy(address, host);
+    if (config_split_host(address, &port)) return -1;
+    int ret = gs_init(&g_server, &g_id, address, port, config_dir());
     if (ret != GS_OK) {
         LOGE("gs_init failed (%d): %s", ret, gs_error);
         return -1;
@@ -129,8 +135,8 @@ static int cmd_pair(const char *host) {
     snprintf(pin, sizeof(pin), "%04u", (rnd[0] << 8 | rnd[1]) % 10000u);
 
     printf("\n  Pairing PIN: %s\n"
-           "  Enter it in the Sunshine UI (https://%s:47990/pin)\n\n",
-           pin, host);
+           "  Enter it in the Sunshine web interface on %s.\n\n",
+           pin, g_server.address);
 
     if (gs_pair(&g_server, pin) != GS_OK) {
         LOGE("pairing failed: %s", gs_error);

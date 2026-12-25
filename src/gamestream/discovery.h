@@ -78,7 +78,7 @@ int subnet_discover(mdns_host_t *hosts, int count, int capacity);
 
 /* Incremental scan for the menu (runs on a worker thread).
  *
- *   scan_job_begin(hint_host)  spawn the worker (hint = last host, may
+ *   scan_job_begin(hint_host, port)  spawn the worker (hint = last host, may
  *                              be NULL/empty)
  *   scan_job_poll(...)         snapshot the current results + status
  *   scan_job_done(...)         1 once the scan has finished
@@ -87,7 +87,7 @@ int subnet_discover(mdns_host_t *hosts, int count, int capacity);
  */
 typedef struct scan_job scan_job_t;
 
-scan_job_t *scan_job_begin(const char *hint_host);
+scan_job_t *scan_job_begin(const char *hint_host, unsigned short port);
 int scan_job_poll(scan_job_t *j, mdns_host_t *out_hosts, int cap,
                   char *phase_text, size_t phase_cap);
 int scan_job_done(scan_job_t *j);

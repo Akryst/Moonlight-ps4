@@ -1,171 +1,71 @@
 <div align="center">
 
-# Moonlight PS4
+# ☾ Moonlight PS4 ✧
 
-### 1.4.1
+**Your PC library, a DualShock 4, and the comfiest seat in the house.**
 
-Your PC games, on your PS4. Built around a DualShock 4 and Sunshine.
+[![Release 1.4.5](https://img.shields.io/badge/PS4-v1.4.5-b8ceff?labelColor=253457)](https://github.com/Akryst/Moonlight-ps4/releases/tag/v1.4.5)
+![Tested on PS4 firmware 14.04](https://img.shields.io/badge/tested_on-firmware_14.04-ffc7df?labelColor=253457)
 
-![Version](https://img.shields.io/badge/release-1.4.1-36CADB?style=flat-square&labelColor=172B40)
-![Platform](https://img.shields.io/badge/PS4-9.00%20%2F%20GoldHEN-0B1525?style=flat-square&labelColor=172B40)
+**[Download PKG](https://github.com/Akryst/Moonlight-ps4/releases/download/v1.4.5/Moonlight-PS4-01.45.pkg)**  ·  [Release notes & SHA-256](https://github.com/Akryst/Moonlight-ps4/releases/tag/v1.4.5)  ·  [Setup](#setup)  ·  [Controls](#controls)
 
-**[Download PKG](https://github.com/Akryst/Moonlight-ps4/releases/download/v1.4.1/Moonlight-PS4-01.41.pkg)** · **[Release notes and checksums](https://github.com/Akryst/Moonlight-ps4/releases/tag/v1.4.1)**
+<img src="design/orbis-library.png" width="960" alt="Orbis library with Desktop selected against a deep blue wave background">
 
-<img src="design/console/library-ps4-1.4.0.jpg" alt="Actual PS4 capture of the portrait library with Buckshot Roulette selected" width="960">
-
-<sub>Actual PS4 capture from the build leading into 1.4.0. Game artwork belongs to its respective owners.</sub>
+<sub>Orbis ✧ Rendered on PC with the native PS4 menu code and a sample library.</sub>
 
 </div>
 
-I wanted this to feel like an app you'd actually open on a console. Pick your PC,
-find a game, play. So the library got a proper redesign, the settings finally have
-some breathing room, and the controller prompts are actual images.
+## Features
 
-**1.4.0** brings the interface work and the controller/network updates together.
-There's still work to do, but this is a much nicer place to play from.
+Stream games and your desktop from a PC running [Sunshine](https://github.com/LizardByte/Sunshine) to your PS4.
 
-## what's new in 1.4.1
+- **Make it yours.** Browse cover art in the animated Orbis carousel, switch to portrait covers in Midnight, or turn on reduced motion.
+- **Pick up where you left off.** Wake a saved PC over the network, resume a session, or return to the library while the game keeps running.
+- **Play together.** Connect up to four DualShock 4 controllers. Use the touchpad as a mouse, with two-finger right-click and scrolling.
+- **Tune the stream.** Choose resolution, frame rate and bitrate, check live performance stats, and switch between stereo and optional 5.1 audio.
+- **Keep Steam close.** Open the Steam overlay or Big Picture menu with a controller shortcut.
 
-The extra overlays were clanked. This patch gives them the same quieter look as
-the library: a side panel, a clear selection, actual button images and text that
-has room to breathe. Statistics are smaller, with fixed columns for the numbers.
+## Setup
 
-There was also a real bug underneath the messy stats panel. It wrote five rows
-into space reserved for four. **That's fixed.** The new drawing code checks its
-history bounds and handles invalid timing values too. Controller images load
-before streaming, so drawing the overlays doesn't open or decode image files.
+1. Install [Sunshine](https://github.com/LizardByte/Sunshine/releases/latest) on your PC and add the apps you want to stream.
+2. Install the [PS4 package](https://github.com/Akryst/Moonlight-ps4/releases/download/v1.4.5/Moonlight-PS4-01.45.pkg) with your console's package installer. The title ID is `MLNT00001`.
+3. Connect both devices to the same network. In **PCs**, press **Triangle** to search and select your computer.
+4. Enter the PIN shown on your TV in Sunshine's **PIN** page. Open **Games** and press **✕** to play.
 
-The overlays currently use a fixed dark palette. They don't follow the selected
-menu theme. Host-rendered checks cover 1080p, 720p and 480p; appearance and frame
-cost on the PS4 still need validation. The 1.4.0 features below are all included.
+<details>
+<summary>Can't find your PC?</summary>
 
-## the 1.4 update
+In <b>Settings → Connection</b>, enter your PC's local IPv4 address. For a custom Sunshine HTTP port, include it in the address, for example <code>192.168.1.20:49000</code>. The default HTTP port is <code>47989</code>. Port <code>47990</code> is for the web interface.
 
-The library has portrait covers, game backgrounds, smoother focus movement and
-a splash transition when you open the app. Covers and the game list are cached
-on disk. Refreshing them happens in the background, so the menu stays usable.
-Five themes are included: Midnight, Mono, Blue Wave, Daylight and Cinema.
-Reduced motion is available in Settings.
+</details>
 
-Up to **four logged-in DualShock 4s** get their own controller slots and player
-colors. Rumble reaches the motors, and host lightbar changes go back to the
-matching physical pad. Input uses a 4 ms polling interval, targeting 250 Hz.
-The L1 + R1 + Options shortcut keeps its short Guide pulse, including when you
-hold the buttons down.
+<details>
+<summary>Want Steam and Playnite artwork in your library?</summary>
 
-The touchpad can work as a mouse: move, drag, click, two-finger right click and
-high-resolution scrolling. Games can request gyro and accelerometer reports.
-You can turn motion off globally or just for the game selected in Library.
-Deadzone and Cross/Circle swap settings are still there too.
+The optional [Windows companion](https://github.com/Akryst/Moonlight-ps4/releases/download/v1.4.0/Moonlight-PS4-Steam-Companion-01.40.zip) syncs installed titles and available artwork with Sunshine. Follow the [companion setup guide](docs/STEAM.md).
 
-Starting a game now shows its name, the current launch step and elapsed time.
-Circle cancels. If a session gets stuck, the launch flow can clean it up and retry.
-Errors show the PC's answer, with X to retry and Triangle to refresh the app list.
-A dropped stream gets automatic resume attempts instead of immediately dumping
-you back into the library.
+</details>
 
-**5.1 audio** is optional under Settings -> Audio. It uses the PS4's 8-channel
-HDMI output and falls back to a stereo downmix if that port can't be opened.
-Stereo stays the default. Settings -> Exit -> Exit Moonlight gives the app a
-title-side exit to the dashboard. The development-version startup toast is gone.
+## Controls
 
-And yeah, **Playnite** is included if it's installed on your PC. The optional
-Windows companion handles it alongside Steam. Synchronization runs once when
-Moonlight opens and connects. Returning from a game or refreshing the library
-doesn't start another scan. The old five-minute PowerShell interruptions stay gone.
-
-## settings, finally
-
-<img src="design/console/settings-ps4-1.4.0.jpg" alt="Actual PS4 capture of the grouped settings screen" width="960">
-
-Connection, Video, Audio, Controller, Advanced and Exit have their own sections.
-Changes save automatically. This is another capture from the PS4, not a desktop
-mockup. Both screenshots were taken on the 01.36 test build before the release
-version and startup notification were changed.
-
-## install
-
-The tested console setup is an original PS4 on **firmware 9.00 with GoldHEN**,
-a DualShock 4 and a wired PC running [Sunshine](https://github.com/LizardByte/Sunshine).
-Other console and firmware combinations haven't been verified.
-
-1. Download `Moonlight-PS4-01.41.pkg` and `SHA256SUMS` from the
-   [1.4.1 release](https://github.com/Akryst/Moonlight-ps4/releases/tag/v1.4.1).
-2. Install the PKG through GoldHEN's Package Installer. The title ID is still
-   `MLNT00001`, so it updates the existing app and keeps `/data/moonlight`.
-3. Open **Computers** and connect to your PC. Use Triangle to search or enter
-   the PC's IPv4 address in Settings if discovery doesn't find it.
-4. Enter the displayed PIN in Sunshine, then open **Library** and pick a game.
-
-A good starting point is **1080p, 60 FPS, 20,000 kbps, hardware decoding and
-Balanced mode**. Use Desktop for external launchers such as TruckersMP.
-
-For Steam library synchronization and installed Playnite detection, grab
-[the 1.4.0 Windows companion](https://github.com/Akryst/Moonlight-ps4/releases/download/v1.4.0/Moonlight-PS4-Steam-Companion-01.40.zip) and follow
-[the companion setup](docs/STEAM.md). The companion hasn't changed in 1.4.1. If you already updated it for 1.4.0,
-you're set. Older installations need the updated scripts for Playnite support. Sunshine streaming also works without it.
-
-## controls
-
-| Input | Action |
+| On the DualShock 4 | In Moonlight |
 | --- | --- |
-| D-pad | Navigate |
-| X / Circle | Confirm / back |
+| D-pad · ✕ · ◯ | Move · Select · Back |
 | L1 / R1 | Switch tabs |
-| Triangle | Search for PCs / refresh games |
-| Square in Library | Select the running game for resume |
-| Options in Library | Ask to close the active host session |
-| L1 + R1 + Options while streaming | Send a short Guide pulse to the PC |
+| △ | Find PCs or refresh the library |
+| □ in Games | Select the running app to resume |
+| Options in Games | Request to close the running app on the PC |
+| L1 + R1 + Options | Open Steam during a stream |
 | Hold L3 + R3 for 2.5 seconds | Open the stream menu in BGRA mode |
-| Circle during launch | Cancel the launch |
-| X / Triangle after a launch error | Retry / refresh the app list |
 
-The physical PS button belongs to the console menu. Use the Guide shortcut for
-Steam Big Picture. The stream menu has touchpad, performance overlay, bitrate
-and quit controls. Inputs return to neutral before going back to the game.
+**Steam shortcut** sends **Shift + Tab** by default. Enable the Steam overlay on your PC and keep the game in focus. For Big Picture, choose **Settings → Controller → Steam shortcut → Big Picture** to send **Ctrl + 1**. The PS button stays with the console.
 
-## what still needs testing
+## Credits
 
-This is still an **experimental homebrew client**. The UI has been captured on
-real hardware, and the package build and automated checks pass. That doesn't
-turn every new feature into a hardware-tested one.
+Maintained by [Akryst](https://github.com/Akryst). Based on [JaimeJimenezG's PS4 client](https://github.com/JaimeJimenezG/Moonlight-ps4), with the [Orbis design](https://github.com/raferrazz/Moonlight-ps4/commit/1622a0d) and contributions to input, networking, recovery and audio from [raferrazz](https://github.com/raferrazz/Moonlight-ps4).
 
-Four physical pads together, gyro calibration, HDMI surround channel routing,
-network-drop recovery and both exit paths still need broader console testing.
-The fault handlers record a marker and exit; they don't repair the underlying
-fault or guarantee that closing through the system menu avoids a crash dialog.
+Built with [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c), [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain), FFmpeg, Opus and mbedTLS. This unofficial client is independent of the Moonlight project. Upstream licenses and notices apply.
 
-Locked 60 FPS isn't guaranteed. Older measurements are in
-[the presentation notes](docs/PRESENTATION_01_34.md) and
-[the ETS2 analysis](docs/ETS2_01_32.md); they're not benchmarks for 1.4.0.
-Native YCbCr presentation remains experimental and doesn't support the stream
-menu overlay. Use the normal BGRA path for that menu.
+[Build guide](docs/BUILD.md) · [Dependencies](third_party/DEPS) · [Fonts](vendor/FONT-LICENSE.txt) · [Artwork](design/ASSETS_01_31.md) · [Controller icons](preview/assets/README.md)
 
-## building and reporting issues
-
-Build instructions are in [docs/BUILD.md](docs/BUILD.md). The imported changes,
-adaptations and validation details are in [the integration notes](docs/FORK_INTEGRATION.md).
-
-For a bug report, include your client version, PS4 model/firmware, Sunshine
-version, connection type, resolution, bitrate and the steps that trigger it.
-Performance overlay and file logging help with stutters. Remove personal data
-from logs and keep pairing keys and certificates private.
-
-## credits
-
-Maintained by [Akryst](https://github.com/Akryst).
-
-Based on [JaimeJimenezG/Moonlight-ps4](https://github.com/JaimeJimenezG/Moonlight-ps4).
-Controller, recovery, HTTP, audio and presentation work was adapted from
-[raferrazz/Moonlight-ps4](https://github.com/raferrazz/Moonlight-ps4).
-
-Built with [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c),
-[OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain), Sunshine,
-FFmpeg, Opus and mbedTLS. Dependency pins: [third_party/DEPS](third_party/DEPS).
-Font notices: [vendor/FONT-LICENSE.txt](vendor/FONT-LICENSE.txt).
-UI asset notes: [design/ASSETS_01_31.md](design/ASSETS_01_31.md) and
-[controller prompts](preview/assets/README.md).
-
-This is an unofficial client, independent of the official Moonlight project.
-Existing upstream licenses and notices apply. Product names and game artwork
-belong to their respective owners.
+<div align="center"><sub>✧ ･ﾟ Happy streaming (˶ᵔ ᵕ ᵔ˶) ﾟ･ ✧</sub></div>

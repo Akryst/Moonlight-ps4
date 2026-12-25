@@ -6,7 +6,15 @@ void video_ui_end(void);
 #include <assert.h>
 
 
-static int saves,quits;
+static int saves,quits,host_game=7;
+static atomic_int hold_status;
+static void finish_close(ui_state_t *st) {
+    for (int i=0; i<2000; i++) {
+        if (close_poll(st)) return;
+        usleep(1000);
+    }
+    assert(0 && "close worker timed out");
+}
 void log_printf(const char *fmt,...){(void)fmt;}
 void log_notify(const char *fmt,...){(void)fmt;}
 void log_set_file_enabled(int enabled,const char *path){(void)enabled;(void)path;}
@@ -14,7 +22,12 @@ int config_save(const app_config_t *cfg,const char *directory){(void)cfg;(void)d
 void ui_art_start(gs_server_t *server,const char *directory){(void)server;(void)directory;}
 void ui_art_stop(void){}
 void ui_art_clear(void){}
-int gs_refresh_status(gs_server_t *server){(void)server;return GS_OK;}
+int gs_refresh_status(gs_server_t *server){
+    while (atomic_load(&hold_status)) usleep(1000);
+    server->paired=true;
+    server->currentGame=host_game;
+    return GS_OK;
+}
 int gs_applist(gs_server_t *server,app_entry_t **apps){(void)server;*apps=NULL;return GS_OK;}
 void xml_applist_free(app_entry_t *apps){(void)apps;}
 int gs_quit_app(gs_server_t *server){quits++;server->currentGame=0;return GS_OK;}
@@ -29,7 +42,22 @@ int main(void) {
     server.currentGame=7;apps_input(&st,MENU_BTN_SQUARE);assert(st.sel_app==6 && st.result==-1000);
     apps_input(&st,MENU_BTN_OPTIONS);assert(st.close_confirm && quits==0);
     apps_input(&st,MENU_BTN_CIRCLE);assert(!st.close_confirm && quits==0);
-    apps_input(&st,MENU_BTN_OPTIONS);apps_input(&st,MENU_BTN_CROSS);assert(quits==1 && !st.close_confirm);
+    atomic_store(&hold_status,1);
+    apps_input(&st,MENU_BTN_OPTIONS);apps_input(&st,MENU_BTN_CROSS);
+    assert(close_job.expected==7 && !st.close_confirm && !quits);
+    apps_input(&st,MENU_BTN_RIGHT);assert(st.sel_app==7);
+    apps_input(&st,MENU_BTN_CROSS);assert(st.result==-1000);
+    atomic_store(&hold_status,0);
+    finish_close(&st);assert(quits==1 && !server.currentGame);
+    server.currentGame=7;host_game=8;
+    apps_input(&st,MENU_BTN_OPTIONS);apps_input(&st,MENU_BTN_CROSS);
+    finish_close(&st);assert(quits==1 && server.currentGame==8);
+    change_host(&cfg,"192.168.1.2",47989);
+    strcpy(cfg.wol_mac,"AA:BB:CC:DD:EE:FF");cfg.wol_auto=true;
+    change_host(&cfg,"192.168.1.2",47989);assert(cfg.wol_mac[0]);
+    strcpy(cfg.app_name,"23");
+    change_host(&cfg,"192.168.1.3",47989);
+    assert(!cfg.wol_mac[0] && !cfg.wol_auto && !cfg.app_name[0]);
     st.apps_err=2;apps_input(&st,MENU_BTN_RIGHT);apps_input(&st,MENU_BTN_CROSS);assert(st.tab==TAB_PCS);
     st.error_action=0;apps_input(&st,MENU_BTN_CROSS);assert(st.result==UI_MENU_RECONNECT);
     st.tab=TAB_SETTINGS;st.apps_err=0;st.sel_set=0;st.set_group=0;
@@ -40,6 +68,7 @@ int main(void) {
     settings_input(&st,MENU_BTN_RIGHT);assert(cfg.controller_deadzone==25);
     settings_input(&st,MENU_BTN_LEFT);assert(cfg.controller_deadzone==24);
     st.sel_set=1;settings_input(&st,MENU_BTN_CROSS);assert(cfg.swap_face_buttons);
+    st.sel_set=5;settings_input(&st,MENU_BTN_CROSS);assert(cfg.steam_big_picture);
     st.set_group=4;st.sel_set=1;settings_input(&st,MENU_BTN_CROSS);assert(cfg.reduced_motion);
     assert(saves>0);
     for(int count=1;count<=256;count++)for(int selected=0;selected<count;selected++) {

@@ -1260,9 +1260,10 @@ static void present_submit_flip(int next, uint8_t *dst, uint64_t convert_us) {
         qm_view_t menu;qm_view(&menu);
         if(menu.open)ui_stream_menu(&surface,&menu);
         else{
-            ui_stream_hold(&surface,input_stats_hold_progress());
+            int progress=input_stats_hold_progress();
+            ui_stream_hold(&surface,progress);
             uint64_t deadline=atomic_load(&s_hint_deadline_us),now=now_us();
-            if(deadline>now){uint64_t left=deadline-now;ui_stream_hint(&surface,left<400000?220u*left/400000:220);}
+            if(!progress && deadline>now)ui_stream_hint(&surface,240);
         }
     }
 #endif
@@ -1549,10 +1550,10 @@ int video_ui_flip(int idx) {
         return -1;
     __asm__ volatile("sfence" ::: "memory");
     sceGnmFlushGarlic();
-    /* Mode ASAP (2): VSYNC may block if pending does not drop (cur=-1 typical). */
-    int32_t rc = sceVideoOutSubmitFlip(s_video, idx, 2u, 0);
-    if (rc != 0)
-        rc = sceVideoOutSubmitFlip(s_video, idx, (uint32_t)s_flip_mode, 0);
+    /* Use the mode accepted by the startup probe (normally VSYNC). */
+    int32_t rc = sceVideoOutSubmitFlip(s_video, idx, (uint32_t)s_flip_mode, 0);
+    if (rc != 0 && s_flip_mode != 2)
+        rc = sceVideoOutSubmitFlip(s_video, idx, 2u, 0);
     if (rc == 0) {
         s_fb_index = idx;
         s_last_flip_idx = idx;
@@ -1566,9 +1567,9 @@ int video_ui_flip(int idx) {
 static int video_ui_flip_wc(int idx) {
     if (s_video < 0 || idx < 0 || idx >= s_fb_count)
         return -1;
-    int32_t rc = sceVideoOutSubmitFlip(s_video, idx, 2u, 0);
-    if (rc != 0)
-        rc = sceVideoOutSubmitFlip(s_video, idx, (uint32_t)s_flip_mode, 0);
+    int32_t rc = sceVideoOutSubmitFlip(s_video, idx, (uint32_t)s_flip_mode, 0);
+    if (rc != 0 && s_flip_mode != 2)
+        rc = sceVideoOutSubmitFlip(s_video, idx, 2u, 0);
     if (rc == 0) {
         s_fb_index = idx;
         s_last_flip_idx = idx;
@@ -1584,12 +1585,12 @@ int video_ui_present(const uint8_t *src, int src_pitch) {
     if (!src || s_video < 0 || !s_use_bgra || s_fb_count < 1)
         return -1;
 
-    /* If the flip queue is full, do not block: drop this frame. */
+    /* Only one UI flip may be outstanding. Never write into a queued frame. */
     {
         MlVideoOutFlipStatus st;
         memset(&st, 0, sizeof(st));
-        if (sceVideoOutGetFlipStatus(s_video, &st) == 0 &&
-            st.numFlipPending >= s_fb_count - 1) {
+        if (sceVideoOutGetFlipStatus(s_video, &st) != 0 ||
+            st.numFlipPending > 0) {
             return -1;
         }
     }
@@ -1606,7 +1607,19 @@ int video_ui_present(const uint8_t *src, int src_pitch) {
     uint8_t *dst = via_wc ? (uint8_t *)s_fb_wc[next] : (uint8_t *)s_fb_cpu[next];
     int rows = s_buf_h;
     size_t row_bytes = (size_t)s_width * 4u;
-    if (src_pitch == s_pitch && (size_t)src_pitch == row_bytes) {
+    if (src_pitch < (int)row_bytes || s_pitch < (int)row_bytes)
+        return -1;
+    if (!via_wc && !((uintptr_t)dst & 15) && !(s_pitch & 15) && !(row_bytes & 15)) {
+        /* The WC alias is optional. Bypass dirty CPU cache lines on the
+         * fallback path too, including the last rows near the footer. */
+        for (int y = 0; y < rows; y++) {
+            const uint8_t *in = src + (size_t)y * src_pitch;
+            uint8_t *out = dst + (size_t)y * s_pitch;
+            for (size_t x = 0; x < row_bytes; x += 16)
+                _mm_stream_si128((__m128i *)(out + x),
+                                 _mm_loadu_si128((const __m128i *)(in + x)));
+        }
+    } else if (src_pitch == s_pitch && (size_t)src_pitch == row_bytes) {
         memcpy(dst, src, row_bytes * (size_t)rows);
     } else {
         for (int r = 0; r < rows; r++) {

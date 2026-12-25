@@ -233,7 +233,7 @@ static int load_serverinfo(gs_server_t *server, bool https) {
 
     server->httpsPort = httpsPort ? (unsigned short)atoi(httpsPort) : 0;
     if (!server->httpsPort)
-        server->httpsPort = 47984;
+        server->httpsPort = server->httpPort > 5 ? server->httpPort - 5 : 47984;
 
     if (strstr(state, "_SERVER_BUSY") == NULL) {
         // After GFE 2.8 currentgame stays set even with no active session.
@@ -274,7 +274,9 @@ int gs_init(gs_server_t *server, client_identity_t *id, const char *address,
          server->paired, server->httpsPort, server->appVersion);
 
     LOGI("gs_init: HTTPS serverinfo port %u ...", server->httpsPort);
-    if (load_serverinfo(server, true) != GS_OK) {
+    int probe = load_serverinfo(server, true);
+    if (probe != GS_OK) {
+        server->pairing_probe_failed = probe == GS_IO_ERROR;
         LOGW("gs_init: HTTPS serverinfo failed (normal if not paired); paired=0");
         server->paired = false;
     } else {
@@ -743,6 +745,9 @@ int gs_start_app(gs_server_t *server, STREAM_CONFIGURATION *config, int appId,
     free(result);
     result = NULL;
 
+    /* A reply without a URL must not inherit the previous session's endpoint. */
+    server->rtspSessionUrl[0] = 0;
+    server->serverInfo.rtspSessionUrl = NULL;
     if (xml_search(resp.body, resp.len, "sessionUrl0", &result) == GS_OK) {
         snprintf(server->rtspSessionUrl, sizeof(server->rtspSessionUrl), "%s", result);
         server->serverInfo.rtspSessionUrl = server->rtspSessionUrl;

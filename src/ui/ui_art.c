@@ -264,7 +264,9 @@ void ui_art_draw_round(gs_server_t *server, int app_id, ui_surface_t *surface,
         ui_image_round(surface, x, y, width, height, slots[slot].rgba, slots[slot].w, slots[slot].h,radius);
     else {
         const ui_theme_t *t = ui_theme_current();
-        ui_round_rect(surface,x,y,width,height,radius,t->panel);
+        if (!ui_theme_index() && width == height)
+            ui_landscape(surface,x,y,width,height,radius);
+        else ui_round_rect(surface,x,y,width,height,radius,t->panel);
         ui_icon(surface,x+width/2-40,y+height/2-35,80,0,t->text);
     }
     pthread_mutex_unlock(&art_mutex);

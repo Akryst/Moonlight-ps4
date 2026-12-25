@@ -136,6 +136,7 @@ void ui_launch_screen_run(const char *game, const char *verb,
     uint8_t *staging = (uint8_t *)malloc(bytes);
     if (!staging) {
         LOGE("launch screen: staging malloc failed");
+        video_ui_end();
         return;
     }
 
@@ -298,7 +299,7 @@ enum {
     SET_REDUCED,
     SET_DEADZONE,
     SET_SWAP_FACE,
-    SET_SURROUND,SET_TOUCHPAD_MOUSE,SET_GYRO,SET_TITLE_MOTION,SET_EXIT,
+    SET_SURROUND,SET_TOUCHPAD_MOUSE,SET_GYRO,SET_TITLE_MOTION,SET_STEAM,SET_EXIT,
     SET_COUNT,
 };
 
@@ -319,14 +320,14 @@ static const char *k_set_names[SET_COUNT] = {
     "Reduced motion",
     "Stick deadzone",
     "Swap Cross / Circle",
-    "5.1 surround (HDMI)","Touchpad mouse","Motion input","Motion for selected game","Exit Moonlight",
+    "5.1 surround (HDMI)","Touchpad mouse","Motion input","Motion for selected game","Steam shortcut","Exit Moonlight",
 };
 
 /* Numeric IPv4 keyboard. */
 #define OSK_COLS 3
 #define OSK_ROWS 4
 static const char k_osk_chars[OSK_ROWS][OSK_COLS + 1] = {
-    "123", "456", "789", ".0."
+    "123", "456", "789", ".0:"
 };
 
 typedef struct { const char *name;int count;int rows[8]; } settings_group_t;
@@ -334,7 +335,7 @@ static const settings_group_t setting_groups[]={
     {"Connection",1,{SET_HOST}},
     {"Video",3,{SET_RES,SET_FPS,SET_BITRATE}},
     {"Audio",2,{SET_LOCAL_AUDIO,SET_SURROUND}},
-    {"Controller",5,{SET_DEADZONE,SET_SWAP_FACE,SET_TOUCHPAD_MOUSE,SET_GYRO,SET_TITLE_MOTION}},
+    {"Controller",6,{SET_DEADZONE,SET_SWAP_FACE,SET_TOUCHPAD_MOUSE,SET_GYRO,SET_TITLE_MOTION,SET_STEAM}},
     {"Advanced",8,{SET_THEME,SET_REDUCED,SET_PREFER_HW,SET_SHOW_STATS,SET_FILE_LOG,SET_DECODE_MODE,SET_SOPS,SET_PREFER_YCBCR}},
     {"Exit",1,{SET_EXIT}}
 };
@@ -369,7 +370,10 @@ typedef struct {
     uint64_t selection_save_at;
     float rail_position,focus_position;
     int motion_ready;
-    int close_confirm;
+    uint64_t wave_tick;
+    int close_confirm; /* app ID at the time of confirmation */
+    int catalog_refresh;
+    uint64_t close_notice_until;
     int error_action;
 
     int osk_active;
@@ -391,6 +395,7 @@ typedef struct apps_job {
     int apps_err;  /* 1 applist failed, 2 no connection */
     int napps;
     ui_app_t apps[UI_MAX_APPS];
+    int ignore_game; /* menu thread only, status predates a close */
     int status_ok;   /* serverinfo succeeded */
     int current_game;
     int paired;
@@ -405,7 +410,10 @@ typedef struct apps_job {
 } apps_job_t;
 
 static void apps_cache_path(const ui_state_t *st, char *out, size_t cap) {
-    snprintf(out, cap, "%s/%s", st->config_dir, APPS_CACHE_FILE);
+    if (st->cfg->http_port == GS_DEFAULT_HTTP_PORT)
+        snprintf(out, cap, "%s/%s", st->config_dir, APPS_CACHE_FILE);
+    else
+        snprintf(out, cap, "%s/%s.%u", st->config_dir, APPS_CACHE_FILE, st->cfg->http_port);
 }
 
 static void apps_sanitize_name(char *name) {
@@ -582,7 +590,8 @@ static int apps_job_poll(ui_state_t *st) {
         LOGW("ui: applist refresh failed: %s", j->error);
     }
     if (j->status_ok && st->server) {
-        st->server->currentGame = j->current_game;
+        if (!j->ignore_game)
+            st->server->currentGame = j->current_game;
         st->server->paired = j->paired != 0;
         /* keep the live server's MAC current and adopt it for
          * Wake-on-LAN right in the menu (syncing only at connect
@@ -637,29 +646,61 @@ static void fetch_apps_async(ui_state_t *st) {
 
 static void fetch_apps(ui_state_t *st){fetch_apps_async(st);}
 
-static const char *active_app_name(const ui_state_t *st) {
-    if (!st->server || st->server->currentGame == 0)
-        return NULL;
-    for (int i = 0; i < st->napps; i++) {
-        if (st->apps[i].id == st->server->currentGame)
-            return st->apps[i].name;
-    }
+/* The worker owns a snapshot. Only the menu publishes the result. */
+typedef struct {
+    gs_server_t server;
+    int expected;
+    atomic_int done;
+    int closed, checked;
+} close_job_t;
+static close_job_t close_job;
+static int close_on_return;
+
+void ui_menu_close_on_return(int app_id) {
+    close_on_return = app_id;
+}
+
+static void *close_worker(void *arg) {
+    close_job_t *job = arg;
+    gs_server_t *server = &job->server;
+    job->checked = gs_refresh_status(server) == GS_OK && server->paired;
+    if (job->checked && server->currentGame == job->expected)
+        job->closed = gs_quit_app(server) == GS_OK;
+    else
+        job->closed = job->checked && !server->currentGame;
+    atomic_store(&job->done, 1);
     return NULL;
 }
 
-static void quit_active_stream(ui_state_t *st) {
-    if (!st->server || st->server->currentGame == 0)
+static void close_start(ui_state_t *st, int expected) {
+    if (!st->server || !expected || close_job.expected) return;
+    close_job.server = *st->server;
+    close_job.expected = expected;
+    atomic_store(&close_job.done, 0);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, close_worker, &close_job)) {
+        close_job.expected = 0;
+        snprintf(st->notice, sizeof(st->notice), "Could not close the game. Try again.");
         return;
-    int id = st->server->currentGame;
-    const char *name = active_app_name(st);
-    LOGI("ui: closing active stream id=%d name='%s'", id, name ? name : "?");
-    if (gs_quit_app(st->server) != GS_OK) {
-        LOGW("ui: gs_quit_app failed: %s", gs_error ? gs_error : "?");
-        (void)gs_refresh_status(st->server);
-    } else {
-        LOGI("ui: stream closed");
-        LOGN("Stream closed");
     }
+    pthread_detach(thread);
+    st->close_notice_until = 0;
+    st->notice[0] = 0;
+}
+
+static int close_poll(ui_state_t *st) {
+    if (!close_job.expected || !atomic_load(&close_job.done)) return 0;
+    close_job.expected = 0;
+    if (st->job) st->job->ignore_game = 1;
+    if (close_job.checked && st->server)
+        st->server->currentGame = close_job.server.currentGame;
+    if (close_job.closed) {
+        LOGN("Session closed");
+    } else {
+        snprintf(st->notice, sizeof(st->notice), "Could not close the game. Check your PC.");
+        st->close_notice_until = ui_now_us() + 4000000;
+    }
+    return 1;
 }
 
 static void preselect_app(ui_state_t *st) {
@@ -687,9 +728,14 @@ static void set_value_str(const ui_state_t *st, int row, char *out, size_t cap) 
     case SET_REDUCED: snprintf(out,cap,"%s",c->reduced_motion?"On":"Off");break;
     case SET_DEADZONE: snprintf(out,cap,"%d%%",c->controller_deadzone);break;
     case SET_SWAP_FACE: snprintf(out,cap,"%s",c->swap_face_buttons?"On":"Off");break;
+    case SET_STEAM: snprintf(out,cap,"%s",c->steam_big_picture?"Big Picture":"In-game overlay");break;
     case SET_THEME: snprintf(out, cap, "%s", ui_theme_name(c->ui_theme)); break;
     case SET_DECODE_MODE: snprintf(out, cap, "%s", c->dec_pipeline_depth > 1 ? "Balanced" : "Low latency"); break;
-    case SET_HOST:        snprintf(out, cap, "%s", c->host); break;
+    case SET_HOST:
+        if (c->http_port != GS_DEFAULT_HTTP_PORT)
+            snprintf(out, cap, "%s:%u", c->host, c->http_port);
+        else snprintf(out, cap, "%s", c->host);
+        break;
     case SET_DEBUG_HOST:  snprintf(out, cap, "%s", c->debug_host); break;
     case SET_RES:         snprintf(out, cap, "%dx%d", c->stream.width, c->stream.height); break;
     case SET_FPS:         snprintf(out, cap, "%d", c->stream.fps); break;
@@ -734,20 +780,38 @@ static void osk_open(ui_state_t *st, int target) {
     st->osk_row = 0;
     st->osk_col = 0;
     const char *cur = (target == SET_HOST) ? st->cfg->host : st->cfg->debug_host;
-    snprintf(st->osk_buf, sizeof(st->osk_buf), "%s", cur);
+    if (target == SET_HOST) set_value_str(st, SET_HOST, st->osk_buf, sizeof(st->osk_buf));
+    else snprintf(st->osk_buf, sizeof(st->osk_buf), "%s", cur);
+}
+
+static void change_host(app_config_t *cfg, const char *address, unsigned short port) {
+    if (strcmp(cfg->host, address) || cfg->http_port != port) {
+        if (cfg->host[0] && cfg->app_name[0] &&
+            strspn(cfg->app_name, "0123456789") == strlen(cfg->app_name))
+            cfg->app_name[0] = 0;
+        cfg->last_app[0] = 0;
+        cfg->paired_before = false;
+        cfg->wol_mac[0] = 0;
+        cfg->wol_auto = false;
+        snprintf(cfg->host, sizeof(cfg->host), "%s", address);
+        cfg->http_port = port;
+    }
 }
 
 static void osk_accept(ui_state_t *st) {
-    if (!mdns_valid_ipv4(st->osk_buf)) {
-        snprintf(st->notice, sizeof(st->notice), "Enter a valid PC IPv4 address (for example 192.168.1.100).");
+    unsigned short port = GS_DEFAULT_HTTP_PORT;
+    char address[CONFIG_MAX_HOST];
+    snprintf(address, sizeof(address), "%s", st->osk_buf);
+    if ((st->osk_target == SET_HOST && config_split_host(address, &port)) ||
+        !mdns_valid_ipv4(address)) {
+        snprintf(st->notice, sizeof(st->notice), "Enter an IPv4 address and optional HTTP port (1-65535).");
         return;
     }
     st->notice[0] = 0;
     if (st->osk_target == SET_HOST) {
-        if (strcmp(st->cfg->host, st->osk_buf) != 0) {
-            snprintf(st->cfg->host, sizeof(st->cfg->host), "%s", st->osk_buf);
-            st->cfg->http_port = 47989;
-            st->cfg->last_app[0]=0;
+        if (strcmp(st->cfg->host, address) || port != st->cfg->http_port) {
+            if (close_job.expected) return;
+            change_host(st->cfg, address, port);
             st->host_dirty = 1;
         }
         save_cfg(st);
@@ -769,7 +833,7 @@ static void osk_input(ui_state_t *st, unsigned pr) {
     if (pr & MENU_BTN_RIGHT) st->osk_col = (st->osk_col + 1) % OSK_COLS;
     if (pr & MENU_BTN_CROSS) {
         size_t len = strlen(st->osk_buf);
-        if (len + 1 < sizeof(st->osk_buf)) {
+        if (len < 21) {
             st->osk_buf[len] = k_osk_chars[st->osk_row][st->osk_col];
             st->osk_buf[len + 1] = '\0';
         }
@@ -789,14 +853,6 @@ static void osk_input(ui_state_t *st, unsigned pr) {
 
 static void launch_selected(ui_state_t *st) {
     if (st->napps > 0) {
-        if (st->server && st->server->currentGame != 0 &&
-            st->server->currentGame != st->apps[st->sel_app].id) {
-            quit_active_stream(st);
-            if (st->server->currentGame != 0) {
-                LOGN("Close the active session before starting another game");
-                return;
-            }
-        }
         ui_menu_set_pending_game(st->apps[st->sel_app].name);
         snprintf(st->cfg->app_name, sizeof(st->cfg->app_name), "%d",
                  st->apps[st->sel_app].id);
@@ -809,20 +865,23 @@ static void launch_selected(ui_state_t *st) {
 }
 
 static void apps_input(ui_state_t *st, unsigned pr) {
+    if (st->close_confirm) {
+        int expected = st->close_confirm;
+        if (pr & MENU_BTN_CIRCLE) st->close_confirm = 0;
+        else if (pr & MENU_BTN_CROSS) {
+            st->close_confirm = 0;
+            close_start(st, expected);
+        }
+        return;
+    }
+    if (close_job.expected)
+        pr &= ~(MENU_BTN_CROSS | MENU_BTN_OPTIONS | MENU_BTN_TRIANGLE);
     if(st->apps_err || !st->napps) {
         if(pr&(MENU_BTN_LEFT|MENU_BTN_RIGHT|MENU_BTN_UP|MENU_BTN_DOWN))st->error_action=!st->error_action;
         if(pr&MENU_BTN_CIRCLE)st->tab=TAB_PCS;
         if((pr&MENU_BTN_TRIANGLE) || ((pr&MENU_BTN_CROSS) && !st->error_action)) {
             ui_art_stop();save_cfg(st);st->result=UI_MENU_RECONNECT;
         } else if(pr&MENU_BTN_CROSS)st->tab=TAB_PCS;
-        return;
-    }
-    if(st->close_confirm) {
-        if(pr&MENU_BTN_CIRCLE)st->close_confirm=0;
-        if(pr&MENU_BTN_CROSS) {
-            ui_art_stop();quit_active_stream(st);st->close_confirm=0;
-            ui_art_start(st->server,st->config_dir);
-        }
         return;
     }
     if((pr&MENU_BTN_SQUARE) && st->server && st->server->currentGame) {
@@ -846,13 +905,13 @@ static void apps_input(ui_state_t *st, unsigned pr) {
         else {fetch_apps(st);preselect_app(st);ui_art_start(st->server,st->config_dir);}
     }
     if(pr&MENU_BTN_CIRCLE)st->tab=TAB_PCS;
-    if((pr&MENU_BTN_OPTIONS) && st->server && st->server->currentGame)st->close_confirm=1;
-    if(pr&MENU_BTN_CROSS) {
+    int active = st->server ? st->server->currentGame : 0;
+    if (active && ((pr & MENU_BTN_OPTIONS) ||
+                   ((pr & MENU_BTN_CROSS) && active != st->apps[st->sel_app].id))) {
+        st->close_confirm = active;
+    } else if (pr & MENU_BTN_CROSS) {
         ui_art_stop();
-        if(st->server && st->server->currentGame && st->server->currentGame!=st->apps[st->sel_app].id) {
-            /* Switching apps also closes the active host app; make it explicit first. */
-            st->close_confirm=1;ui_art_start(st->server,st->config_dir);
-        } else launch_selected(st);
+        launch_selected(st);
     }
 }
 
@@ -896,6 +955,7 @@ static void settings_input(ui_state_t *st, unsigned pr) {
         if(c->controller_deadzone>25)c->controller_deadzone=25;
         break;
     case SET_SWAP_FACE: c->swap_face_buttons=!c->swap_face_buttons;break;
+    case SET_STEAM: c->steam_big_picture=!c->steam_big_picture;break;
     case SET_THEME:
         c->ui_theme = (c->ui_theme + (dir ? dir : 1) + UI_THEME_COUNT) % UI_THEME_COUNT;
         ui_theme_set(c->ui_theme);
@@ -948,7 +1008,7 @@ static void draw_osk(ui_state_t *st, ui_surface_t *s) {
     ui_rect(s, px - 4, py - 4, pw + 8, ph + 8, COL_ACCENT);
     ui_rect(s, px, py, pw, ph, COL_PANEL);
 
-    const char *title = "PC IP ADDRESS";
+    const char *title = "PC IP ADDRESS  /  OPTIONAL HTTP PORT";
     ui_text(s, px + 32, py + 28, 3, COL_ACCENT, title);
 
     /* Value with cursor */
@@ -998,14 +1058,15 @@ static void draw_settings(ui_state_t *st, ui_surface_t *s) {
     }
     int setting=group->rows[st->sel_set];
     const char *help[SET_COUNT][2]={
-        [SET_HOST]={"Enter your gaming PC's IP address.","Use Computers to scan the network."},
+        [SET_HOST]={"Enter your PC's IPv4 address.","Optional port: 192.168.1.100:47989"},
         [SET_RES]={"1080p shows more detail.","720p uses less bandwidth."},
         [SET_FPS]={"60 FPS makes movement fluid.","30 FPS reduces host and network load."},
         [SET_BITRATE]={"Higher bitrate keeps more detail.","Lower it if your connection struggles."},
         [SET_LOCAL_AUDIO]={"Also play stream audio on the PC.","Console audio stays enabled."},
         [SET_DEADZONE]={"Ignore small stick movements near centre.","Raise this if the camera drifts."},
         [SET_SWAP_FACE]={"Swap Cross and Circle on the host.","The console menu keeps its controls."},
-        [SET_THEME]={"Choose a colour palette.","Your library keeps the same layout."},
+        [SET_STEAM]={"Shift + Tab opens the in-game overlay.","Ctrl + 1 opens the Big Picture menu."},
+        [SET_THEME]={"Orbis uses a sliding game row.","Other themes use portrait covers."},
         [SET_REDUCED]={"Disable menu motion and crossfades.","Focus changes immediately."},
         [SET_PREFER_HW]={"Prefer the console hardware decoder.","Software remains the fallback."},
         [SET_SHOW_STATS]={"Show performance statistics in game.","Disable for a cleaner picture."},
@@ -1018,7 +1079,7 @@ static void draw_settings(ui_state_t *st, ui_surface_t *s) {
     if(help[setting][0])ui_label_fit(s,1290,382,24,0,COL_DIM,help[setting][0],530);
     if(help[setting][1])ui_label_fit(s,1290,430,24,0,COL_DIM,help[setting][1],530);
     if(st->set_group==3) {
-        ui_label(s,1290,572,24,0,COL_DIM,"L1 + R1 + Options: host Guide");
+        ui_label(s,1290,572,24,0,COL_DIM,"L1 + R1 + Options: Steam menu");
         ui_label(s,1290,620,24,0,COL_DIM,"Options + touchpad: return to menu");
     }
     ui_label(s,1290,810,23,0,COL_DIM,"Changes save automatically.");
@@ -1044,11 +1105,12 @@ static void pcs_seed_saved(ui_state_t *st) {
 static void scan_start(ui_state_t *st) {
     if (st->scan)
         return;
-    st->scan = scan_job_begin(st->cfg->host[0] ? st->cfg->host : NULL);
+    st->scan = scan_job_begin(st->cfg->host[0] ? st->cfg->host : NULL, st->cfg->http_port);
     if (st->scan) {
         LOGI("ui: network scan started (hint='%s')",
              st->cfg->host[0] ? st->cfg->host : "-");
-        snprintf(st->notice, sizeof(st->notice), "Checking for your PC...");
+        if (!st->notice[0])
+            snprintf(st->notice, sizeof(st->notice), "Checking for your PC...");
     }
 }
 
@@ -1060,13 +1122,15 @@ static int scan_poll(ui_state_t *st) {
         return 0;
     mdns_host_t found[MDNS_MAX_HOSTS];
     found[0].address[0] = 0; /* scan_job_poll only writes n entries */
+    int finished = scan_job_done(st->scan);
     int n = scan_job_poll(st->scan, found, MDNS_MAX_HOSTS,
                           st->scan_phase, sizeof(st->scan_phase));
     int redraw = 0;
     for (int i = 0; i < n; i++) {
         int hit = -1;
         for (int k = 0; k < st->nhosts; k++)
-            if (!strcmp(st->hosts[k].address, found[i].address)) {
+            if (st->hosts[k].port == found[i].port &&
+                !strcmp(st->hosts[k].address, found[i].address)) {
                 hit = k;
                 break;
             }
@@ -1089,8 +1153,10 @@ static int scan_poll(ui_state_t *st) {
             redraw = 1;
         }
     }
-    if (scan_job_done(st->scan)) {
+    if (finished) {
         scan_job_finish(&st->scan);
+        if (!strcmp(st->notice, "Checking for your PC..."))
+            st->notice[0] = 0;
         LOGI("ui: network scan finished (%d hosts)", st->nhosts);
         redraw = 1;
     }
@@ -1098,17 +1164,23 @@ static int scan_poll(ui_state_t *st) {
 }
 
 static void pcs_input(ui_state_t *st, unsigned pr) {
+    if ((pr & MENU_BTN_OPTIONS) && !st->server && st->cfg->paired_before &&
+        !close_job.expected && st->nhosts &&
+        !strcmp(st->hosts[st->sel_host].address, st->cfg->host) &&
+        st->hosts[st->sel_host].port == st->cfg->http_port) {
+        st->cfg->paired_before = false;
+        st->result = UI_MENU_RECONNECT;
+        return;
+    }
     if (pr & MENU_BTN_TRIANGLE) scan_start(st);
     if (st->nhosts && (pr & MENU_BTN_UP))
         st->sel_host = (st->sel_host + st->nhosts - 1) % st->nhosts;
     if (st->nhosts && (pr & MENU_BTN_DOWN))
         st->sel_host = (st->sel_host + 1) % st->nhosts;
-    if (pr & MENU_BTN_CROSS) {
+    if ((pr & MENU_BTN_CROSS) && !close_job.expected) {
         if (st->nhosts) {
             mdns_host_t *h = &st->hosts[st->sel_host];
-            if(strcmp(st->cfg->host,h->address))st->cfg->last_app[0]=0;
-            snprintf(st->cfg->host, sizeof(st->cfg->host), "%s", h->address);
-            st->cfg->http_port = h->port;
+            change_host(st->cfg, h->address, h->port);
             save_cfg(st);
             st->result = UI_MENU_RECONNECT;
         } else if (st->cfg->host[0]) st->result = UI_MENU_RECONNECT;
@@ -1155,7 +1227,8 @@ static void draw_all(ui_state_t *st, ui_surface_t *s) {
         ui_control_image(s,UI_CROSS,480,590,44);ui_label(s,540,596,28,0,COL_TEXT,"Close session");
         ui_control_image(s,UI_CIRCLE,1000,590,44);ui_label(s,1060,596,28,0,COL_TEXT,"Keep playing");
     }
-    if(st->notice[0])ui_label_fit(s,design_sidebar()?440:64,948,20,0,COL_WARN,st->notice,1300);
+    if(close_job.expected)ui_label_fit(s,design_sidebar()?440:64,948,20,0,COL_DIM,"Closing session...",1300);
+    else if(st->notice[0])ui_label_fit(s,design_sidebar()?440:64,948,20,0,COL_WARN,st->notice,1300);
     if(st->osk_active)draw_osk(st,s);
 }
 int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) {
@@ -1181,6 +1254,10 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
     }
     LOGI("ui: menu open (server=%s)", server ? "OK" : "NULL");
 
+    if (close_on_return) {
+        close_start(&st, close_on_return);
+        close_on_return = 0;
+    }
     apps_load_cache(&st);preselect_app(&st);pcs_seed_saved(&st);
     /* Offscreen staging: drawing NEVER touches the on-screen buffer. */
     size_t stage_pitch = (size_t)UI_W * 4u;
@@ -1199,6 +1276,8 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
     int animating=0;
     if(!display)LOGW("ui: transition buffer unavailable; displaying without animation");
 
+    /* Prevent the first cached cover from doing synchronous network I/O. */
+    ui_art_start(st.server,st.config_dir);
     /* First frame NOW: don't hide splash until we have an image (avoids black). */
     {
         ui_surface_t s = { staging, (int)stage_pitch, UI_W, UI_H };
@@ -1215,7 +1294,6 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
     s_intro_pending=0;
 
     fetch_apps_async(&st);
-    ui_art_start(st.server,st.config_dir);
     if (!server) scan_start(&st);
 
     /*
@@ -1237,8 +1315,19 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
     while (st.result == -1000) {
         unsigned pr = 0, held = 0;
         if(apps_job_poll(&st))dirty=1;
-        if(stream_take_catalog_update()){if(st.job)st.refresh_retry_wait=1;else fetch_apps_async(&st);}
-        if(st.refresh_retry_wait==1 && !st.job){st.refresh_retry_wait=0;fetch_apps_async(&st);}
+        if (close_poll(&st)) dirty = 1;
+        if (st.close_notice_until && ui_now_us() >= st.close_notice_until) {
+            st.close_notice_until = 0;
+            if (!strcmp(st.notice, "Could not close the game. Check your PC.")) {
+                st.notice[0] = 0;
+                dirty = 1;
+            }
+        }
+        if (server && stream_take_catalog_update()) st.catalog_refresh = 1;
+        if (st.catalog_refresh && !st.job) {
+            st.catalog_refresh = 0;
+            fetch_apps_async(&st);
+        }
         if(scan_poll(&st))dirty=1;
         if(st.refresh_retry_wait>0 && !st.job && !st.napps && --st.refresh_retry_wait==0)fetch_apps_async(&st);
         unsigned revision=ui_art_revision();
@@ -1264,8 +1353,11 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
                 input_menu_absorb();
         }
 
+        ui_tab_t previous_tab = st.tab;
         if (pr) {
-            if (st.osk_active)
+            if (st.close_confirm)
+                apps_input(&st, pr);
+            else if (st.osk_active)
                 osk_input(&st, pr);
             else if (pr & (MENU_BTN_L1 | MENU_BTN_R1)) {
                 st.tab = (ui_tab_t)((st.tab + ((pr & MENU_BTN_R1) ? 1 : 2)) % 3);
@@ -1287,18 +1379,28 @@ int ui_menu_run(app_config_t *cfg, gs_server_t *server, const char *config_dir) 
         }
 
         uint64_t motion_now=ui_now_us();
+        uint64_t tick = !cfg->ui_theme && !cfg->reduced_motion ? motion_now / 66667 : 0;
+        if (tick != st.wave_tick) {
+            st.wave_tick = tick;
+            dirty = 1;
+        }
         int motion=design_animate(&st,motion_now-motion_last);motion_last=motion_now;
         int redraw=dirty || motion;
         if(redraw) {
-            draw_all(&st,&target);
-            if(dirty && display && !st.cfg->reduced_motion) {
-                transition_start=ui_now_us();transition_previous=0;animating=1;
-            } else if(!animating || st.cfg->reduced_motion) {animating=0;if(display)memcpy(display,staging,stage_bytes);}
+            /* Artwork and focus changes should never restart a full-screen fade. */
+            if (previous_tab != st.tab && display && !st.cfg->reduced_motion) {
+                transition_start = ui_now_us();
+                transition_previous = 0;
+                animating = 1;
+            } else if (pr || st.cfg->reduced_motion) {
+                animating = 0;
+            }
+            draw_all(&st, animating || !display ? &target : &output);
             dirty=0;
         }
         int transition_frame=animating;
         if(animating) {
-            unsigned progress=ui_motion_progress(ui_now_us()-transition_start,240000);
+            unsigned progress=ui_motion_progress(ui_now_us()-transition_start,150000);
             ui_crossfade(&output,&output,&target,ui_motion_step(transition_previous,progress));
             transition_previous=progress;
             if(progress==255)animating=0;

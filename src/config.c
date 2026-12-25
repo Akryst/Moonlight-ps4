@@ -12,10 +12,30 @@
 #include <orbis/libkernel.h>
 #endif
 
+static int parse_port(const char *text, unsigned short *port) {
+    unsigned value = 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') return -1;
+        value = value * 10 + (*text - '0');
+        if (value > 65535) return -1;
+    }
+    if (!value) return -1;
+    *port = (unsigned short)value;
+    return 0;
+}
+
+int config_split_host(char *host, unsigned short *port) {
+    char *colon = strchr(host, ':');
+    if (!colon) return 0;
+    if (colon == host || parse_port(colon + 1, port)) return -1;
+    *colon = 0;
+    return 0;
+}
+
 void config_set_defaults(app_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     LiInitializeStreamConfiguration(&cfg->stream);
-    cfg->http_port = 47989;
+    cfg->http_port = GS_DEFAULT_HTTP_PORT;
     cfg->stream.width = 1920;
     cfg->stream.height = 1080;
     cfg->stream.fps = 60;
@@ -108,6 +128,7 @@ int config_load(app_config_t *cfg, const char *dir) {
     f = fopen(path, "r");
     if (!f) {
         LOGW("config: no hay %s", path);
+        if (config_split_host(cfg->host, &cfg->http_port)) cfg->host[0] = 0;
         return cfg->host[0] ? 0 : -1;
     }
     LOGI("config: leyendo %s", path);
@@ -129,9 +150,10 @@ int config_load(app_config_t *cfg, const char *dir) {
         else if (!strcmp(key, "host"))
             snprintf(cfg->host, sizeof(cfg->host), "%s", val);
         else if (!strcmp(key, "http_port")) {
-            int port = atoi(val);
-            if (port > 0 && port <= 65535) cfg->http_port = (unsigned short)port;
+            if (parse_port(val, &cfg->http_port)) cfg->http_port = 0;
         }
+        else if (!strcmp(key, "paired_before"))
+            cfg->paired_before = parse_bool(val);
         else if (!strcmp(key, "app"))
             snprintf(cfg->app_name, sizeof(cfg->app_name), "%s", val);
         else if (!strcmp(key, "last_app"))
@@ -140,6 +162,8 @@ int config_load(app_config_t *cfg, const char *dir) {
             cfg->reduced_motion = parse_bool(val);
         else if (!strcmp(key, "swap_face_buttons"))
             cfg->swap_face_buttons = parse_bool(val);
+        else if (!strcmp(key, "steam_big_picture"))
+            cfg->steam_big_picture = parse_bool(val);
         else if (!strcmp(key, "controller_deadzone")) {
             int deadzone=atoi(val);
             if(deadzone>=0 && deadzone<=25)cfg->controller_deadzone=deadzone;
@@ -174,7 +198,7 @@ int config_load(app_config_t *cfg, const char *dir) {
             cfg->autostart = parse_bool(val);
         else if (!strcmp(key, "ui_theme")) {
             int theme = atoi(val);
-            cfg->ui_theme = theme >= 0 && theme < 5 ? theme : 0;
+            cfg->ui_theme = theme >= 0 && theme < 6 ? theme : 0;
         }
         else if (!strcmp(key, "wol_mac")) {
             snprintf(cfg->wol_mac, sizeof(cfg->wol_mac), "%s", val);
@@ -218,6 +242,11 @@ int config_load(app_config_t *cfg, const char *dir) {
      * bitstream in cacheable ONION. Explicit user overrides survive from
      * rev >= 2 onward (the file carries cfg_rev = 2 after the next save).
      */
+    if (config_split_host(cfg->host, &cfg->http_port) || !cfg->http_port) {
+        cfg->host[0] = 0;
+        cfg->http_port = GS_DEFAULT_HTTP_PORT;
+        cfg->paired_before = false;
+    }
     if (cfg_rev < 2) {
         LOGW("config: rev %d < 2; aplicando nuevos defaults de decode "
              "(depth %d→2, au_onion %d→1)",
@@ -248,11 +277,13 @@ int config_save(const app_config_t *cfg, const char *dir) {
             "cfg_rev = 3\n"
             "host = %s\n"
             "http_port = %u\n"
+            "paired_before = %s\n"
             "app = %s\n"
             "last_app = %s\n"
             "reduced_motion = %s\n"
             "controller_deadzone = %d\n"
             "swap_face_buttons = %s\n"
+            "steam_big_picture = %s\n"
             "debug_host = %s\n"
             "width = %d\n"
             "height = %d\n"
@@ -281,8 +312,9 @@ int config_save(const app_config_t *cfg, const char *dir) {
             "dec_fb_garlic = %s\n"
             "bgra_workers = %d\n"
             "bgra_nt = %d\n",
-            cfg->host, (unsigned)cfg->http_port, cfg->app_name,
-            cfg->last_app,cfg->reduced_motion?"true":"false",cfg->controller_deadzone,cfg->swap_face_buttons?"true":"false",cfg->debug_host,
+            cfg->host, (unsigned)cfg->http_port, cfg->paired_before ? "true" : "false", cfg->app_name,
+            cfg->last_app,cfg->reduced_motion?"true":"false",cfg->controller_deadzone,cfg->swap_face_buttons?"true":"false",
+            cfg->steam_big_picture?"true":"false",cfg->debug_host,
             cfg->stream.width, cfg->stream.height, cfg->stream.fps, cfg->stream.bitrate,
             cfg->stream.packetSize,
             cfg->sops ? "true" : "false",
