@@ -1,6 +1,6 @@
 <div align="center">
 
-# ☾ Moonlight PS4 ✧
+# Moonlight PS4
 
 **Your PC library, a DualShock 4, and the comfiest seat in the house.**
 
